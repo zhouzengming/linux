@@ -288,15 +288,14 @@
 		compatible = "qcom,wcn7850-pmu";
 
 		pinctrl-names = "default";
-		pinctrl-0 = <&wlan_en>, <&bt_default>, <&sw_ctrl_default>,
-			    <&pmk8550_sleep_clk>;
+		pinctrl-0 = <&wlan_en>, <&bt_default>, <&pmk8550_sleep_clk>;
 
 		wlan-enable-gpios = <&tlmm 80 GPIO_ACTIVE_HIGH>;
 		bt-enable-gpios = <&tlmm 81 GPIO_ACTIVE_HIGH>;
-		swctrl-gpios = <&tlmm 82 GPIO_ACTIVE_HIGH>;
 
 		vdd-supply = <&vreg_s5g_0p85>;
 		vddio-supply = <&vreg_l15b_1p8>;
+		vddio1p2-supply = <&vreg_l3g_1p2>;
 		vddaon-supply = <&vreg_s2g_0p852>;
 		vdddig-supply = <&vreg_s4e_0p95>;
 		vddrfa1p2-supply = <&vreg_s4g_1p25>;
@@ -1442,12 +1441,6 @@
 		function = "gpio";
 		drive-strength = <16>;
 		bias-disable;
-	};
-
-	sw_ctrl_default: sw-ctrl-default-state {
-		pins = "gpio82";
-		function = "gpio";
-		bias-pull-down;
 	};
 
 	modem_1p8_2_default: modem-1p8-2-default-state {

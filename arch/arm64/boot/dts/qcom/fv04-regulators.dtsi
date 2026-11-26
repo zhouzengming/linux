@@ -278,7 +278,7 @@
 
 		vreg_l15b_1p8: ldo15 {
 			regulator-name = "vreg_l15b_1p8";
-			regulator-min-microvolt = <1760000>;
+			regulator-min-microvolt = <1800000>;
 			regulator-max-microvolt = <1800000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 			regulator-always-on;
@@ -406,7 +406,7 @@
 
 		vreg_s4e_0p95: smps4 {
 			regulator-name = "vreg_s4e_0p95";
-			regulator-min-microvolt = <870100>;
+			regulator-min-microvolt = <952000>;
 			regulator-max-microvolt = <1152000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 			regulator-always-on;
@@ -534,7 +534,7 @@
 
 		vreg_s2g_0p852: smps2 {
 			regulator-name = "vreg_s2g_0p852";
-			regulator-min-microvolt = <500000>;
+			regulator-min-microvolt = <980000>;
 			regulator-max-microvolt = <1053200>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
@@ -548,7 +548,7 @@
 
 		vreg_s4g_1p25: smps4 {
 			regulator-name = "vreg_s4g_1p25";
-			regulator-min-microvolt = <1172000>;
+			regulator-min-microvolt = <1350000>;
 			regulator-max-microvolt = <1800000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 			regulator-always-on;
@@ -556,14 +556,14 @@
 
 		vreg_s5g_0p85: smps5 {
 			regulator-name = "vreg_s5g_0p85";
-			regulator-min-microvolt = <800000>;
-			regulator-max-microvolt = <1002600>;
+			regulator-min-microvolt = <952000>;
+			regulator-max-microvolt = <1004000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
 
 		vreg_s6g_1p86: smps6 {
 			regulator-name = "vreg_s6g_1p86";
-			regulator-min-microvolt = <1800000>;
+			regulator-min-microvolt = <1900000>;
 			regulator-max-microvolt = <2192000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 			regulator-always-on;
