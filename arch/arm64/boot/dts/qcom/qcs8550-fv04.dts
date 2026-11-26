@@ -87,7 +87,8 @@
 	m2-power-ctrl {
 		compatible = "faiot,fv04-m2-power-ctrl";
 		pinctrl-names = "default";
-		pinctrl-0 = <&qps615_wol_default>;
+		pinctrl-0 = <&qps615_wol_default>, <&usb_hub_rest_default>;
+		usb-hub-reset-gpios = <&tlmm 2 GPIO_ACTIVE_HIGH>;
 		tc9563-i2c = <&i2c_hub_2 0x77>;
 		ep-reset-gpio-mask = <0x6>;
 		tc9563-reg-update = <0x82c030 0x1>,

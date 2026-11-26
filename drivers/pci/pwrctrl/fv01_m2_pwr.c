@@ -13,6 +13,7 @@
  *   Downstream Ports 1..3 (Buses 03..05).
  */
 
+#include <linux/bits.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/gpio/consumer.h>
@@ -36,6 +37,11 @@
 #define TC9563_RESET_GPIO_REG		0x801210
 #define TC9563_DEFAULT_EP_RESET_BITS	0x0000000cU
 
+#define FV04_TC9563_USB3_RESET_BIT	BIT(1)	/* DSP2 -> Bus 04 Renesas uPD720201 */
+#define FV04_TC9563_M2_RESET_BIT	BIT(2)	/* DSP1 -> Bus 03 M.2 Key-M NVMe */
+#define FV04_TC9563_EP_RESET_MASK	(FV04_TC9563_USB3_RESET_BIT | \
+					 FV04_TC9563_M2_RESET_BIT)
+
 struct fv01_m2_variant {
 	bool gpios_optional;
 	u32 default_ep_reset_mask;
@@ -51,6 +57,7 @@ struct fv01_m2_pwr {
 	struct gpio_desc *pwr_en_gpio;
 	struct gpio_desc *wwan_dis_gpio;
 	struct gpio_desc *reset_gpio;
+	struct gpio_desc *usb_hub_reset_gpio;
 	struct i2c_adapter *i2c_adap;
 	u16 i2c_addr;
 	u32 ep_reset_mask;
@@ -66,6 +73,8 @@ struct fv01_m2_pwr {
 	struct notifier_block pci_nb;
 	struct delayed_work check_work;
 };
+
+static struct fv01_m2_pwr *fv04_early_m2;
 
 static int fv01_tc9563_i2c_read(struct i2c_adapter *adap, u16 addr,
 				u32 reg, u32 *val)
@@ -181,25 +190,78 @@ static int fv01_m2_power_on_locked(struct fv01_m2_pwr *m2, bool cold_seq)
 	return 0;
 }
 
+static void fv04_usb_hub_reset_set(struct fv01_m2_pwr *m2, bool assert_rst)
+{
+	if (!m2->usb_hub_reset_gpio)
+		return;
+	/*
+	 * TLMM GPIO2 (upd720x_power) drives Renesas uPD720201 PONRSTB via an
+	 * NPN inverter: physical HIGH (raw 1) holds uPD720201 in hardware
+	 * reset; physical LOW (raw 0) releases uPD720201 to exit POR.
+	 */
+	gpiod_direction_output_raw(m2->usb_hub_reset_gpio, assert_rst ? 1 : 0);
+}
+
 static void fv01_m2_rescan_dsp(struct pci_dev *dsp)
 {
-	if (!dsp)
+	if (!dsp || !dsp->subordinate)
 		return;
-	if (dsp->subordinate)
-		pci_rescan_bus(dsp->subordinate);
+	pci_scan_child_bus(dsp->subordinate);
+	pci_assign_unassigned_bridge_resources(dsp);
+	pci_bus_add_devices(dsp->subordinate);
+}
+
+static bool fv04_tc9563_wait_dsp_ready(struct pci_dev *dsp, int timeout_ms,
+				       bool settle_gen2, u16 *out_lnksta)
+{
+	int elapsed = 0;
+	u16 lnksta = 0;
+
+	while (elapsed <= timeout_ms) {
+		pcie_capability_read_word(dsp, PCI_EXP_LNKSTA, &lnksta);
+		if ((lnksta & PCI_EXP_LNKSTA_DLLLA) &&
+		    !(lnksta & PCI_EXP_LNKSTA_LT)) {
+			if (settle_gen2 &&
+			    (lnksta & PCI_EXP_LNKSTA_CLS) == 1 &&
+			    elapsed + 30 <= timeout_ms) {
+				msleep(30);
+				elapsed += 30;
+				pcie_capability_read_word(dsp, PCI_EXP_LNKSTA,
+							  &lnksta);
+				if ((lnksta & PCI_EXP_LNKSTA_DLLLA) &&
+				    !(lnksta & PCI_EXP_LNKSTA_LT))
+					break;
+				continue;
+			}
+			break;
+		}
+		if (elapsed >= timeout_ms)
+			break;
+		msleep(25);
+		elapsed += 25;
+	}
+
+	if (out_lnksta)
+		*out_lnksta = lnksta;
+	return (lnksta & PCI_EXP_LNKSTA_DLLLA) && !(lnksta & PCI_EXP_LNKSTA_LT);
 }
 
 static void fv01_m2_check_work_fn(struct work_struct *work)
 {
 	struct fv01_m2_pwr *m2 = container_of(to_delayed_work(work),
 					      struct fv01_m2_pwr, check_work);
-	struct pci_dev *dsp1, *dsp2 = NULL, *dsp3 = NULL, *ep;
+	struct pci_dev *dsp1, *dsp2 = NULL, *dsp3 = NULL, *ep, *usb_ep = NULL;
+	bool missing_m2, missing_usb;
 	u32 mask = m2->ep_reset_mask;
-	u16 lnksta = 0;
+	u16 lnksta = 0, lnk2 = 0;
 	int i;
 
 	ep = pci_get_domain_bus_and_slot(1, 3, 0);
-	if (ep && (!m2->variant->rescan_all_dsps || m2->tc9563_programmed)) {
+	if (m2->variant->pulse_ep_reset)
+		usb_ep = pci_get_domain_bus_and_slot(1, 4, 0);
+
+	if (ep && (!m2->variant->pulse_ep_reset || usb_ep) &&
+	    (!m2->variant->rescan_all_dsps || m2->tc9563_programmed)) {
 		dsp1 = pci_get_domain_bus_and_slot(1, 2, PCI_DEVFN(1, 0));
 		if (dsp1) {
 			pcie_capability_read_word(dsp1, PCI_EXP_LNKSTA, &lnksta);
@@ -210,9 +272,27 @@ static void fv01_m2_check_work_fn(struct work_struct *work)
 			 ep->vendor, ep->device, ep->class, lnksta,
 			 lnksta & PCI_EXP_LNKSTA_CLS,
 			 (lnksta & PCI_EXP_LNKSTA_NLW) >> PCI_EXP_LNKSTA_NLW_SHIFT);
+		if (usb_ep) {
+			dsp2 = pci_get_domain_bus_and_slot(1, 2, PCI_DEVFN(2, 0));
+			if (dsp2) {
+				pcie_capability_read_word(dsp2, PCI_EXP_LNKSTA, &lnk2);
+				pci_dev_put(dsp2);
+			}
+			dev_info(m2->dev,
+				 "USB3 endpoint 0001:04:00.0 online (%04x:%04x, class=0x%06x, lnksta=0x%04x speed=%u width=x%u)\n",
+				 usb_ep->vendor, usb_ep->device, usb_ep->class, lnk2,
+				 lnk2 & PCI_EXP_LNKSTA_CLS,
+				 (lnk2 & PCI_EXP_LNKSTA_NLW) >> PCI_EXP_LNKSTA_NLW_SHIFT);
+			pci_dev_put(usb_ep);
+		}
 		pci_dev_put(ep);
 		return;
 	}
+
+	missing_m2 = !ep;
+	missing_usb = m2->variant->pulse_ep_reset && !usb_ep;
+	if (usb_ep)
+		pci_dev_put(usb_ep);
 	if (ep)
 		pci_dev_put(ep);
 
@@ -220,10 +300,10 @@ static void fv01_m2_check_work_fn(struct work_struct *work)
 	if (!dsp1)
 		return;
 
-	if (m2->variant->rescan_all_dsps) {
+	if (m2->variant->rescan_all_dsps || missing_usb)
 		dsp2 = pci_get_domain_bus_and_slot(1, 2, PCI_DEVFN(2, 0));
+	if (m2->variant->rescan_all_dsps)
 		dsp3 = pci_get_domain_bus_and_slot(1, 2, PCI_DEVFN(3, 0));
-	}
 
 	if (m2->i2c_adap) {
 		u32 ver = 0, gpio_cfg = 0, rst_gpio = 0;
@@ -241,27 +321,40 @@ static void fv01_m2_check_work_fn(struct work_struct *work)
 				 m2->i2c_addr, ver, gpio_cfg, rst_gpio, mask);
 
 			if (m2->variant->pulse_ep_reset) {
-				u32 pulse_bits = m2->variant->m2_ep_reset_bit ?
-						 (m2->variant->m2_ep_reset_bit & mask) : mask;
+				u32 m2_bit = m2->variant->m2_ep_reset_bit ?
+					     (m2->variant->m2_ep_reset_bit & mask) : mask;
+				u32 pulse_bits = 0;
 				u32 new_cfg = gpio_cfg & ~mask;
 				u32 assert_rst, deassert_rst;
 
+				if (missing_m2)
+					pulse_bits |= m2_bit;
+				if (missing_usb)
+					pulse_bits |= (FV04_TC9563_USB3_RESET_BIT & mask);
+				if (!pulse_bits)
+					pulse_bits = m2_bit;
+
 				/*
-				 * Always keep sibling DSP2 (0001:04:00.0 Renesas USB3, BIT(1))
-				 * deasserted HIGH so its link training / early xHCI handoff is
-				 * never interrupted, and issue a clean active-low PERST# pulse
-				 * solely on DSP1 M.2 Key-M (BIT(2)).
+				 * Pulse only the missing downstream endpoint(s) so an
+				 * already-enumerated sibling (Renesas USB3 on BIT(1) or
+				 * active NVMe on BIT(2)) is never interrupted.
 				 */
 				deassert_rst = rst_gpio | mask;
 				assert_rst = deassert_rst & ~pulse_bits;
 
+				if (missing_usb)
+					fv04_usb_hub_reset_set(m2, true);
 				fv01_tc9563_i2c_write(m2->i2c_adap, m2->i2c_addr,
 						      TC9563_RESET_GPIO_REG, assert_rst);
 				fv01_tc9563_i2c_write(m2->i2c_adap, m2->i2c_addr,
 						      TC9563_GPIO_CONFIG_REG, new_cfg);
-				msleep(25);
+				msleep(missing_usb ? 50 : 25);
 				fv01_tc9563_i2c_write(m2->i2c_adap, m2->i2c_addr,
 						      TC9563_RESET_GPIO_REG, deassert_rst);
+				if (missing_usb) {
+					msleep(5);
+					fv04_usb_hub_reset_set(m2, false);
+				}
 				fv01_tc9563_i2c_read(m2->i2c_adap, m2->i2c_addr,
 						     TC9563_GPIO_CONFIG_REG, &gpio_cfg);
 				fv01_tc9563_i2c_read(m2->i2c_adap, m2->i2c_addr,
@@ -270,14 +363,14 @@ static void fv01_m2_check_work_fn(struct work_struct *work)
 					 "TC9563 0x%02x pulsed EP PERST# (pulse=0x%x): gpio_cfg=0x%08x reset_gpio=0x%08x\n",
 					 m2->i2c_addr, pulse_bits, gpio_cfg, rst_gpio);
 
-				for (i = 0; i < 6; i++) {
-					msleep(100);
-					pcie_capability_read_word(dsp1, PCI_EXP_LNKSTA, &lnksta);
-					if (lnksta & PCI_EXP_LNKSTA_DLLLA)
-						break;
-				}
+				if (missing_m2)
+					fv04_tc9563_wait_dsp_ready(dsp1, 600, true, &lnksta);
+				if (missing_usb && dsp2)
+					fv04_tc9563_wait_dsp_ready(dsp2, 1000, true, &lnk2);
 
-				if (!(lnksta & PCI_EXP_LNKSTA_DLLLA) && !m2->tc9563_programmed) {
+				if (((missing_m2 && !(lnksta & PCI_EXP_LNKSTA_DLLLA)) ||
+				     (missing_usb && dsp2 && !(lnk2 & PCI_EXP_LNKSTA_DLLLA))) &&
+				    !m2->tc9563_programmed) {
 					fv01_tc9563_i2c_write(m2->i2c_adap, m2->i2c_addr,
 							      TC9563_RESET_GPIO_REG, assert_rst);
 					if (m2->num_reg_updates > 0)
@@ -292,7 +385,7 @@ static void fv01_m2_check_work_fn(struct work_struct *work)
 					msleep(25);
 					fv01_tc9563_i2c_write(m2->i2c_adap, m2->i2c_addr,
 							      TC9563_RESET_GPIO_REG, deassert_rst);
-					msleep(200);
+					msleep(250);
 				}
 			} else {
 				if (!m2->tc9563_programmed) {
@@ -340,9 +433,12 @@ static void fv01_m2_check_work_fn(struct work_struct *work)
 
 	/* Poll up to 400 ms for DSP1/DSP2 Data Link Layer Link Active */
 	for (i = 0; i < 4; i++) {
-		u16 lnk2 = PCI_EXP_LNKSTA_DLLLA;
+		lnk2 = PCI_EXP_LNKSTA_DLLLA;
 
-		pcie_capability_read_word(dsp1, PCI_EXP_LNKSTA, &lnksta);
+		if (missing_m2 || !m2->variant->pulse_ep_reset)
+			pcie_capability_read_word(dsp1, PCI_EXP_LNKSTA, &lnksta);
+		else
+			lnksta = PCI_EXP_LNKSTA_DLLLA;
 		if (dsp2)
 			pcie_capability_read_word(dsp2, PCI_EXP_LNKSTA, &lnk2);
 		if ((lnksta & PCI_EXP_LNKSTA_DLLLA) && (lnk2 & PCI_EXP_LNKSTA_DLLLA))
@@ -351,9 +447,12 @@ static void fv01_m2_check_work_fn(struct work_struct *work)
 	}
 
 	pci_lock_rescan_remove();
-	fv01_m2_rescan_dsp(dsp1);
-	fv01_m2_rescan_dsp(dsp2);
-	fv01_m2_rescan_dsp(dsp3);
+	if (missing_m2 || !m2->variant->pulse_ep_reset)
+		fv01_m2_rescan_dsp(dsp1);
+	if (dsp2)
+		fv01_m2_rescan_dsp(dsp2);
+	if (dsp3)
+		fv01_m2_rescan_dsp(dsp3);
 	pci_unlock_rescan_remove();
 
 	pcie_capability_read_word(dsp1, PCI_EXP_LNKSTA, &lnksta);
@@ -371,6 +470,23 @@ static void fv01_m2_check_work_fn(struct work_struct *work)
 			 !!(lnksta & PCI_EXP_LNKSTA_DLLLA), lnksta);
 	}
 
+	if (m2->variant->pulse_ep_reset && dsp2) {
+		pcie_capability_read_word(dsp2, PCI_EXP_LNKSTA, &lnk2);
+		usb_ep = pci_get_domain_bus_and_slot(1, 4, 0);
+		if (usb_ep) {
+			dev_info(m2->dev,
+				 "USB3 endpoint 0001:04:00.0 enumerated (%04x:%04x, class=0x%06x, lnksta=0x%04x speed=%u width=x%u)\n",
+				 usb_ep->vendor, usb_ep->device, usb_ep->class, lnk2,
+				 lnk2 & PCI_EXP_LNKSTA_CLS,
+				 (lnk2 & PCI_EXP_LNKSTA_NLW) >> PCI_EXP_LNKSTA_NLW_SHIFT);
+			pci_dev_put(usb_ep);
+		} else {
+			dev_warn(m2->dev,
+				 "USB3 Bus 0001:04 offline after recovery (DLActive=%d, lnksta=0x%04x)\n",
+				 !!(lnk2 & PCI_EXP_LNKSTA_DLLLA), lnk2);
+		}
+	}
+
 	if (dsp3)
 		pci_dev_put(dsp3);
 	if (dsp2)
@@ -381,9 +497,8 @@ static void fv01_m2_check_work_fn(struct work_struct *work)
 static void fv04_tc9563_early_usp_init(struct fv01_m2_pwr *m2)
 {
 	u32 mask = m2->ep_reset_mask;
-	u32 pulse_bits = m2->variant->m2_ep_reset_bit ?
-			 (m2->variant->m2_ep_reset_bit & mask) : mask;
 	u32 ver = 0, gpio_cfg = 0, rst_gpio = 0;
+	u32 new_cfg, assert_rst, deassert_rst;
 	int r1, r2, r3;
 
 	if (m2->usp_initialized || !m2->i2c_adap)
@@ -402,63 +517,119 @@ static void fv04_tc9563_early_usp_init(struct fv01_m2_pwr *m2)
 		return;
 	}
 
-	if ((gpio_cfg & mask) != 0 || (rst_gpio & mask) != mask) {
-		/*
-		 * Cold boot or reboot from factory 5.15 (where pcie_shutdown
-		 * leaves reset_gpio=0x0): program SerDes/switch updates and
-		 * release BOTH BIT(1) (Renesas uPD720201 USB3) and BIT(2)
-		 * (M.2 Key-M NVMe) BEFORE pci_scan_child_bus_extend() scans
-		 * Bus 02, waiting 450 ms so uPD720201 exits POR without ever
-		 * triggering pcie_failed_link_retrain() 2.5 GT/s downgrade and
-		 * Root Port / Switch MMIO windows are sized for all endpoints.
-		 */
-		u32 new_cfg = gpio_cfg & ~mask;
-		u32 assert_rst = rst_gpio & ~mask;
-		u32 deassert_rst = rst_gpio | mask;
+	/*
+	 * Hold Renesas uPD720201 PONRSTB (TLMM GPIO2) and TC9563 downstream
+	 * PERST# (mask 0x6) asserted while applying TC9563 SerDes / DSP2 lane
+	 * updates over I2C, then release PONRSTB only AFTER TC9563's 100 MHz
+	 * REFCLK and DSP2 SerDes are stable. This clears any warm-reboot SRAM
+	 * firmware lock in uPD720201 and prevents clockless POR lockups.
+	 */
+	new_cfg = gpio_cfg & ~mask;
+	assert_rst = rst_gpio & ~mask;
+	deassert_rst = rst_gpio | mask;
 
-		fv01_tc9563_i2c_write(m2->i2c_adap, m2->i2c_addr,
-				      TC9563_RESET_GPIO_REG, assert_rst);
-		fv01_tc9563_i2c_write(m2->i2c_adap, m2->i2c_addr,
-				      TC9563_GPIO_CONFIG_REG, new_cfg);
-		if (!m2->tc9563_programmed) {
-			if (m2->num_reg_updates > 0)
-				fv01_tc9563_apply_pairs(m2, m2->reg_updates,
-							m2->num_reg_updates,
-							"reg-update");
-			if (m2->num_switch_reg_updates > 0)
-				fv01_tc9563_apply_pairs(m2, m2->switch_reg_updates,
-							m2->num_switch_reg_updates,
-							"switch-reg-update");
-			m2->tc9563_programmed = true;
-		}
-		msleep(25);
-		fv01_tc9563_i2c_write(m2->i2c_adap, m2->i2c_addr,
-				      TC9563_RESET_GPIO_REG, deassert_rst);
-		msleep(450);
-		dev_info(m2->dev,
-			 "TC9563 0x%02x early USP cold-init (ver=0x%x): released mask=0x%x -> 0x%08x\n",
-			 m2->i2c_addr, ver, mask, deassert_rst);
-	} else {
-		/*
-		 * Warm reboot with BIT(1) Renesas USB3 already deasserted HIGH:
-		 * keep BIT(1) HIGH and pulse BIT(2) M.2 Key-M PERST# before Bus 02 scan.
-		 */
-		u32 deassert_rst = rst_gpio | mask;
-		u32 assert_rst = deassert_rst & ~pulse_bits;
-
-		fv01_tc9563_i2c_write(m2->i2c_adap, m2->i2c_addr,
-				      TC9563_RESET_GPIO_REG, assert_rst);
-		msleep(25);
-		fv01_tc9563_i2c_write(m2->i2c_adap, m2->i2c_addr,
-				      TC9563_RESET_GPIO_REG, deassert_rst);
-		msleep(150);
-		dev_info(m2->dev,
-			 "TC9563 0x%02x early USP warm-pulse (ver=0x%x): pulsed 0x%x -> 0x%08x\n",
-			 m2->i2c_addr, ver, pulse_bits, deassert_rst);
+	fv04_usb_hub_reset_set(m2, true);
+	fv01_tc9563_i2c_write(m2->i2c_adap, m2->i2c_addr,
+			      TC9563_RESET_GPIO_REG, assert_rst);
+	fv01_tc9563_i2c_write(m2->i2c_adap, m2->i2c_addr,
+			      TC9563_GPIO_CONFIG_REG, new_cfg);
+	if (!m2->tc9563_programmed) {
+		if (m2->num_reg_updates > 0)
+			fv01_tc9563_apply_pairs(m2, m2->reg_updates,
+						m2->num_reg_updates,
+						"reg-update");
+		if (m2->num_switch_reg_updates > 0)
+			fv01_tc9563_apply_pairs(m2, m2->switch_reg_updates,
+						m2->num_switch_reg_updates,
+						"switch-reg-update");
+		m2->tc9563_programmed = true;
 	}
+	msleep(50);
+	fv01_tc9563_i2c_write(m2->i2c_adap, m2->i2c_addr,
+			      TC9563_RESET_GPIO_REG, deassert_rst);
+	msleep(5);
+	fv04_usb_hub_reset_set(m2, false);
+	msleep(550);
+	dev_info(m2->dev,
+		 "TC9563 0x%02x early USP init (ver=0x%x): sequenced PONRSTB & PERST# mask=0x%x -> 0x%08x\n",
+		 m2->i2c_addr, ver, mask, deassert_rst);
 
 	m2->usp_initialized = true;
 }
+
+/*
+ * Invoked from pci_setup_device() on TC9563 Downstream Ports (0001:02:01.0 and
+ * 0001:02:02.0) BEFORE pci_device_add() calls pcie_failed_link_retrain() and
+ * BEFORE Bus 03/04 child enumeration and bridge MMIO window sizing.
+ *
+ * Ensures onboard Renesas uPD720201 USB3 (0001:02:02.0) and any populated M.2
+ * endpoint (0001:02:01.0) have finished link training and Gen2/Gen3 speed
+ * negotiation so pcie_failed_link_retrain() never aborts an in-flight link.
+ */
+static void fv04_tc9563_dsp_early_fixup(struct pci_dev *dev)
+{
+	struct fv01_m2_pwr *m2 = READ_ONCE(fv04_early_m2);
+	u16 lnksta = 0;
+
+	if (!m2 || !m2->variant->pulse_ep_reset)
+		return;
+	if (pci_domain_nr(dev->bus) != 1 || dev->bus->number != 2)
+		return;
+
+	if (dev->devfn == PCI_DEVFN(2, 0)) {
+		pcie_capability_read_word(dev, PCI_EXP_LNKSTA, &lnksta);
+		if ((lnksta & PCI_EXP_LNKSTA_DLLLA) &&
+		    !(lnksta & PCI_EXP_LNKSTA_LT) &&
+		    (lnksta & PCI_EXP_LNKSTA_CLS) >= 2)
+			return;
+
+		if (!fv04_tc9563_wait_dsp_ready(dev, 1000, true, &lnksta) &&
+		    m2->i2c_adap) {
+			u32 gpio_cfg = 0, rst_gpio = 0;
+			u32 mask = m2->ep_reset_mask;
+			u32 usb_bit = FV04_TC9563_USB3_RESET_BIT & mask;
+
+			if (!fv01_tc9563_i2c_read(m2->i2c_adap, m2->i2c_addr,
+						  TC9563_GPIO_CONFIG_REG, &gpio_cfg) &&
+			    !fv01_tc9563_i2c_read(m2->i2c_adap, m2->i2c_addr,
+						  TC9563_RESET_GPIO_REG, &rst_gpio) &&
+			    usb_bit) {
+				u32 deassert_rst = rst_gpio | mask;
+				u32 assert_rst = deassert_rst & ~usb_bit;
+
+				pci_info(dev,
+					 "Renesas USB3 link not active (lnksta=0x%04x); pulsing GPIO2 PONRSTB & TC9563 PERST#\n",
+					 lnksta);
+				fv04_usb_hub_reset_set(m2, true);
+				fv01_tc9563_i2c_write(m2->i2c_adap, m2->i2c_addr,
+						      TC9563_RESET_GPIO_REG, assert_rst);
+				fv01_tc9563_i2c_write(m2->i2c_adap, m2->i2c_addr,
+						      TC9563_GPIO_CONFIG_REG,
+						      gpio_cfg & ~mask);
+				msleep(50);
+				fv01_tc9563_i2c_write(m2->i2c_adap, m2->i2c_addr,
+						      TC9563_RESET_GPIO_REG, deassert_rst);
+				msleep(5);
+				fv04_usb_hub_reset_set(m2, false);
+				fv04_tc9563_wait_dsp_ready(dev, 1000, true, &lnksta);
+			}
+		}
+
+		pci_info(dev, "TC9563 DSP2 Renesas USB3 link settled (lnksta=0x%04x speed=%u width=x%u)\n",
+			 lnksta, lnksta & PCI_EXP_LNKSTA_CLS,
+			 (lnksta & PCI_EXP_LNKSTA_NLW) >> PCI_EXP_LNKSTA_NLW_SHIFT);
+	} else if (dev->devfn == PCI_DEVFN(1, 0)) {
+		pcie_capability_read_word(dev, PCI_EXP_LNKSTA, &lnksta);
+		if (!(lnksta & PCI_EXP_LNKSTA_DLLLA) &&
+		    (lnksta & (PCI_EXP_LNKSTA_LT | PCI_EXP_LNKSTA_LBMS))) {
+			fv04_tc9563_wait_dsp_ready(dev, 500, true, &lnksta);
+			pci_info(dev, "TC9563 DSP1 M.2 link settled (lnksta=0x%04x speed=%u width=x%u)\n",
+				 lnksta, lnksta & PCI_EXP_LNKSTA_CLS,
+				 (lnksta & PCI_EXP_LNKSTA_NLW) >> PCI_EXP_LNKSTA_NLW_SHIFT);
+		}
+	}
+}
+DECLARE_PCI_FIXUP_EARLY(0x1179, 0x0623, fv04_tc9563_dsp_early_fixup);
 
 static int fv01_m2_pci_notify(struct notifier_block *nb, unsigned long action,
 			      void *data)
@@ -622,6 +793,8 @@ static void fv01_m2_pwr_cleanup(void *data)
 {
 	struct fv01_m2_pwr *m2 = data;
 
+	if (READ_ONCE(fv04_early_m2) == m2)
+		WRITE_ONCE(fv04_early_m2, NULL);
 	bus_unregister_notifier(&pci_bus_type, &m2->pci_nb);
 	cancel_delayed_work_sync(&m2->check_work);
 	if (m2->i2c_adap)
@@ -661,13 +834,14 @@ static const struct fv01_m2_variant fv01_variant = {
 
 static const struct fv01_m2_variant fv04_variant = {
 	.gpios_optional = true,
-	.default_ep_reset_mask = 0x00000006U,
-	.m2_ep_reset_bit = 0x00000004U,
+	.default_ep_reset_mask = FV04_TC9563_EP_RESET_MASK,
+	.m2_ep_reset_bit = FV04_TC9563_M2_RESET_BIT,
 	.pulse_ep_reset = true,
 	/*
-	 * FV04's onboard TC9563 EEPROM already brings up Buses 03..05 at PCIe
-	 * Gen3 x2 during root-port enumeration; skip soft-resetting TC9563 when
-	 * 0001:03:00.0 is already online, and run I2C recovery only if absent.
+	 * FV04's onboard TC9563 EEPROM already brings up Buses 03..05 during
+	 * root-port enumeration; skip soft-resetting TC9563 when both
+	 * 0001:03:00.0 and 0001:04:00.0 are online, and recover only missing
+	 * downstream endpoints otherwise.
 	 */
 	.rescan_all_dsps = false,
 };
@@ -736,6 +910,12 @@ static int fv01_m2_pwr_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(m2->reset_gpio),
 				     "failed to get reset GPIO\n");
 
+	m2->usb_hub_reset_gpio = devm_gpiod_get_optional(dev, "usb-hub-reset",
+							 GPIOD_ASIS);
+	if (IS_ERR(m2->usb_hub_reset_gpio))
+		return dev_err_probe(dev, PTR_ERR(m2->usb_hub_reset_gpio),
+				     "failed to get usb-hub-reset GPIO\n");
+
 	i2c_np = of_parse_phandle(dev->of_node, "tc9563-i2c", 0);
 	if (i2c_np) {
 		of_property_read_u32_index(dev->of_node, "tc9563-i2c", 1, &addr);
@@ -757,9 +937,14 @@ static int fv01_m2_pwr_probe(struct platform_device *pdev)
 				     "failed to execute M.2 power sequence\n");
 	}
 
+	if (variant->pulse_ep_reset)
+		WRITE_ONCE(fv04_early_m2, m2);
+
 	m2->pci_nb.notifier_call = fv01_m2_pci_notify;
 	ret = bus_register_notifier(&pci_bus_type, &m2->pci_nb);
 	if (ret) {
+		if (READ_ONCE(fv04_early_m2) == m2)
+			WRITE_ONCE(fv04_early_m2, NULL);
 		if (m2->i2c_adap)
 			i2c_put_adapter(m2->i2c_adap);
 		return dev_err_probe(dev, ret,
@@ -779,9 +964,23 @@ static int fv01_m2_pwr_probe(struct platform_device *pdev)
 	if (dsp1) {
 		pci_dev_put(dsp1);
 		schedule_delayed_work(&m2->check_work, msecs_to_jiffies(150));
+	} else if (m2->usb_hub_reset_gpio) {
+		/*
+		 * Hold uPD720201 in PONRSTB reset until TC9563 exits RESX#
+		 * and fv04_tc9563_early_usp_init() configures DSP2 SerDes.
+		 */
+		fv04_usb_hub_reset_set(m2, true);
 	}
 
 	return 0;
+}
+
+static void fv01_m2_pwr_shutdown(struct platform_device *pdev)
+{
+	struct fv01_m2_pwr *m2 = platform_get_drvdata(pdev);
+
+	if (m2 && m2->usb_hub_reset_gpio)
+		fv04_usb_hub_reset_set(m2, true);
 }
 
 static int fv01_m2_pwr_resume(struct device *dev)
@@ -816,6 +1015,7 @@ static const struct of_device_id fv01_m2_pwr_of_match[] = {
 
 static struct platform_driver fv01_m2_pwr_driver = {
 	.probe = fv01_m2_pwr_probe,
+	.shutdown = fv01_m2_pwr_shutdown,
 	.driver = {
 		.name = "fv01-m2-pwr",
 		.of_match_table = fv01_m2_pwr_of_match,

@@ -109,17 +109,17 @@
 		pinctrl-0 = <&modem_1p8_2_default>;
 	};
 
-	/* Active-low GPIO2 (no enable-active-high => driven LOW when enabled) */
+	/*
+	 * Supply chain endpoint for &pcie1 vddpe-3v3-supply; TLMM GPIO2
+	 * (upd720x_power / Renesas uPD720201 PONRSTB) is sequenced exclusively
+	 * by /m2-power-ctrl after TC9563 exits RESX# and SerDes tuning completes.
+	 */
 	usb_hub_rest_vreg: regulator-usb-hub-rest {
 		compatible = "regulator-fixed";
 		regulator-name = "usb_hub_rest_vreg";
 		vin-supply = <&modem_1p8_vreg_2>;
 		regulator-min-microvolt = <3300000>;
 		regulator-max-microvolt = <3300000>;
-		gpio = <&tlmm 2 GPIO_ACTIVE_LOW>;
-		startup-delay-us = <450000>;
-		pinctrl-names = "default";
-		pinctrl-0 = <&usb_hub_rest_default>;
 	};
 
 	qca8337_led_vreg: regulator-qca8337-led {
