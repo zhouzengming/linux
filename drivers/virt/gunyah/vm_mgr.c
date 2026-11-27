@@ -517,6 +517,14 @@ static __must_check struct gh_vm *gh_vm_alloc(struct gh_rm *rm)
 	init_waitqueue_head(&ghvm->cons_wait);
 	ghvm->vm_status = GH_RM_VM_STATUS_NO_STATE;
 
+	ghvm->nb.notifier_call = gh_vm_rm_notification;
+	if (gh_rm_notifier_register(ghvm->rm, &ghvm->nb)) {
+		mmdrop(ghvm->mm);
+		gh_rm_put(ghvm->rm);
+		kfree(ghvm);
+		return ERR_PTR(-ENOMEM);
+	}
+
 	return ghvm;
 }
 
@@ -616,11 +624,6 @@ static int gh_vm_start(struct gh_vm *ghvm)
 
 	gh_vm_autodetect_qcom_pil(ghvm);
 
-	ghvm->nb.notifier_call = gh_vm_rm_notification;
-	ret = gh_rm_notifier_register(ghvm->rm, &ghvm->nb);
-	if (ret)
-		goto err;
-
 	ret = gh_rm_alloc_vmid(ghvm->rm, ghvm->requested_vmid);
 	if (ret == -ENODEV && ghvm->auth == GH_RM_VM_AUTH_QCOM_PIL_ELF &&
 	    ghvm->pas_id == 0x22 && ghvm->requested_vmid == 0x31) {
@@ -637,10 +640,8 @@ static int gh_vm_start(struct gh_vm *ghvm)
 			}
 		}
 	}
-	if (ret < 0) {
-		gh_rm_notifier_unregister(ghvm->rm, &ghvm->nb);
+	if (ret < 0)
 		goto err;
-	}
 	ghvm->vmid = ret;
 	ghvm->vm_status = GH_RM_VM_STATUS_LOAD;
 
@@ -939,9 +940,9 @@ static void gh_vm_free(struct work_struct *work)
 
 	gh_vm_mem_reclaim(ghvm);
 
-	if (ghvm->vm_status > GH_RM_VM_STATUS_NO_STATE) {
-		gh_rm_notifier_unregister(ghvm->rm, &ghvm->nb);
+	gh_rm_notifier_unregister(ghvm->rm, &ghvm->nb);
 
+	if (ghvm->vm_status > GH_RM_VM_STATUS_NO_STATE) {
 		ret = gh_rm_dealloc_vmid(ghvm->rm, ghvm->vmid);
 		if (ret && ret != -EOPNOTSUPP)
 			dev_warn(ghvm->parent, "Failed to deallocate vmid: %d\n", ret);

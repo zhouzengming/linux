@@ -275,6 +275,7 @@ struct fastrpc_invoke_ctx {
 	bool is_work_done;
 	/* process updates poll memory instead of glink response */
 	bool is_polled;
+	atomic_t pending_put;
 	struct kref refcount;
 	struct list_head node; /* list of ctxs */
 	struct completion work;
@@ -408,9 +409,11 @@ static void fastrpc_free_map(struct kref *ref)
 	}
 
 	if (map->fl) {
-		spin_lock(&map->fl->lock);
+		unsigned long flags;
+
+		spin_lock_irqsave(&map->fl->lock, flags);
 		list_del(&map->node);
-		spin_unlock(&map->fl->lock);
+		spin_unlock_irqrestore(&map->fl->lock, flags);
 		map->fl = NULL;
 	}
 
@@ -437,13 +440,14 @@ static int fastrpc_map_lookup(struct fastrpc_user *fl, int fd,
 {
 	struct fastrpc_map *map = NULL;
 	struct dma_buf *buf;
+	unsigned long flags;
 	int ret = -ENOENT;
 
 	buf = dma_buf_get(fd);
 	if (IS_ERR(buf))
 		return PTR_ERR(buf);
 
-	spin_lock(&fl->lock);
+	spin_lock_irqsave(&fl->lock, flags);
 	list_for_each_entry(map, &fl->maps, node) {
 		if (map->fd != fd || map->buf != buf)
 			continue;
@@ -458,7 +462,7 @@ static int fastrpc_map_lookup(struct fastrpc_user *fl, int fd,
 		ret = 0;
 		break;
 	}
-	spin_unlock(&fl->lock);
+	spin_unlock_irqrestore(&fl->lock, flags);
 
 	dma_buf_put(buf);
 
@@ -738,9 +742,9 @@ static struct fastrpc_invoke_ctx *fastrpc_context_alloc(
 	init_completion(&ctx->work);
 	INIT_WORK(&ctx->put_work, fastrpc_context_put_wq);
 
-	spin_lock(&user->lock);
+	spin_lock_irqsave(&user->lock, flags);
 	list_add_tail(&ctx->node, &user->pending);
-	spin_unlock(&user->lock);
+	spin_unlock_irqrestore(&user->lock, flags);
 
 	spin_lock_irqsave(&cctx->lock, flags);
 	ret = idr_alloc_cyclic(&cctx->ctx_idr, ctx, 1,
@@ -758,9 +762,9 @@ static struct fastrpc_invoke_ctx *fastrpc_context_alloc(
 
 	return ctx;
 err_idr:
-	spin_lock(&user->lock);
+	spin_lock_irqsave(&user->lock, flags);
 	list_del(&ctx->node);
-	spin_unlock(&user->lock);
+	spin_unlock_irqrestore(&user->lock, flags);
 	fastrpc_user_put(user);
 	fastrpc_channel_ctx_put(cctx);
 	kfree(ctx->maps);
@@ -955,9 +959,13 @@ static int fastrpc_map_attach(struct fastrpc_user *fl, int fd,
 			goto map_err;
 		}
 	}
-	spin_lock(&fl->lock);
-	list_add_tail(&map->node, &fl->maps);
-	spin_unlock(&fl->lock);
+	{
+		unsigned long flags;
+
+		spin_lock_irqsave(&fl->lock, flags);
+		list_add_tail(&map->node, &fl->maps);
+		spin_unlock_irqrestore(&fl->lock, flags);
+	}
 	*ppmap = map;
 
 	return 0;
@@ -1260,6 +1268,8 @@ static int fastrpc_invoke_send(struct fastrpc_session_ctx *sctx,
 	struct fastrpc_channel_ctx *cctx;
 	struct fastrpc_user *fl = ctx->fl;
 	struct fastrpc_msg *msg = &ctx->msg;
+	struct rpmsg_device *rpdev;
+	unsigned long flags;
 	int ret;
 
 	cctx = fl->cctx;
@@ -1274,11 +1284,20 @@ static int fastrpc_invoke_send(struct fastrpc_session_ctx *sctx,
 	msg->sc = ctx->sc;
 	msg->addr = ctx->buf ? ctx->buf->dma_addr : 0;
 	msg->size = roundup(ctx->msg_sz, PAGE_SIZE);
+
+	spin_lock_irqsave(&cctx->lock, flags);
+	rpdev = cctx->rpdev;
+	if (!rpdev) {
+		spin_unlock_irqrestore(&cctx->lock, flags);
+		return -EPIPE;
+	}
 	fastrpc_context_get(ctx);
+	atomic_set(&ctx->pending_put, 1);
+	spin_unlock_irqrestore(&cctx->lock, flags);
 
-	ret = rpmsg_send(cctx->rpdev->ept, (void *)msg, sizeof(*msg));
+	ret = rpmsg_send(rpdev->ept, (void *)msg, sizeof(*msg));
 
-	if (ret)
+	if (ret && atomic_xchg(&ctx->pending_put, 0))
 		fastrpc_context_put(ctx);
 
 	return ret;
@@ -1410,20 +1429,24 @@ static int fastrpc_internal_invoke(struct fastrpc_user *fl,  u32 kernel,
 
 bail:
 	if (err != -ERESTARTSYS && err != -ETIMEDOUT) {
+		unsigned long flags;
+
 		/* We are done with this compute context */
-		spin_lock(&fl->lock);
+		spin_lock_irqsave(&fl->lock, flags);
 		list_del(&ctx->node);
-		spin_unlock(&fl->lock);
+		spin_unlock_irqrestore(&fl->lock, flags);
 		fastrpc_context_put(ctx);
 	}
 
 	if (err == -ERESTARTSYS) {
-		spin_lock(&fl->lock);
+		unsigned long flags;
+
+		spin_lock_irqsave(&fl->lock, flags);
 		list_for_each_entry_safe(buf, b, &fl->mmaps, node) {
 			list_del(&buf->node);
 			list_add_tail(&buf->node, &fl->cctx->invoke_interrupted_mmaps);
 		}
-		spin_unlock(&fl->lock);
+		spin_unlock_irqrestore(&fl->lock, flags);
 	}
 
 	if (err)
@@ -2055,12 +2078,13 @@ static int fastrpc_req_munmap(struct fastrpc_user *fl, char __user *argp)
 	struct fastrpc_buf *buf = NULL, *iter, *b;
 	struct fastrpc_req_munmap req;
 	struct device *dev = fl->sctx->dev;
+	unsigned long flags;
 	int err;
 
 	if (copy_from_user(&req, argp, sizeof(req)))
 		return -EFAULT;
 
-	spin_lock(&fl->lock);
+	spin_lock_irqsave(&fl->lock, flags);
 	list_for_each_entry_safe(iter, b, &fl->mmaps, node) {
 		if ((iter->raddr == req.vaddrout) && (iter->size == req.size)) {
 			list_del(&iter->node);
@@ -2068,7 +2092,7 @@ static int fastrpc_req_munmap(struct fastrpc_user *fl, char __user *argp)
 			break;
 		}
 	}
-	spin_unlock(&fl->lock);
+	spin_unlock_irqrestore(&fl->lock, flags);
 
 	if (!buf) {
 		dev_err(dev, "mmap\t\tpt 0x%09llx [len 0x%08llx] not in list\n",
@@ -2078,9 +2102,9 @@ static int fastrpc_req_munmap(struct fastrpc_user *fl, char __user *argp)
 
 	err = fastrpc_req_munmap_impl(fl, buf);
 	if (err) {
-		spin_lock(&fl->lock);
+		spin_lock_irqsave(&fl->lock, flags);
 		list_add_tail(&buf->node, &fl->mmaps);
-		spin_unlock(&fl->lock);
+		spin_unlock_irqrestore(&fl->lock, flags);
 	}
 
 	return err;
@@ -2095,6 +2119,7 @@ static int fastrpc_req_mmap(struct fastrpc_user *fl, char __user *argp)
 	struct fastrpc_phy_page pages;
 	struct fastrpc_req_mmap req;
 	struct device *dev = fl->sctx->dev;
+	unsigned long flags;
 	int err;
 	u32 sc;
 
@@ -2168,9 +2193,9 @@ static int fastrpc_req_mmap(struct fastrpc_user *fl, char __user *argp)
 		}
 	}
 
-	spin_lock(&fl->lock);
+	spin_lock_irqsave(&fl->lock, flags);
 	list_add_tail(&buf->node, &fl->mmaps);
-	spin_unlock(&fl->lock);
+	spin_unlock_irqrestore(&fl->lock, flags);
 
 	if (copy_to_user((void __user *)argp, &req, sizeof(req))) {
 		err = -EFAULT;
@@ -2195,9 +2220,10 @@ static int fastrpc_req_mem_unmap_impl(struct fastrpc_user *fl, struct fastrpc_me
 	struct fastrpc_mem_unmap_req_msg req_msg = { 0 };
 	int err = 0;
 	u32 sc;
+	unsigned long flags;
 	struct device *dev = fl->sctx->dev;
 
-	spin_lock(&fl->lock);
+	spin_lock_irqsave(&fl->lock, flags);
 	list_for_each_entry_safe(iter, m, &fl->maps, node) {
 		if ((req->fd < 0 || iter->fd == req->fd) && (iter->raddr == req->vaddr)) {
 			map = iter;
@@ -2205,7 +2231,7 @@ static int fastrpc_req_mem_unmap_impl(struct fastrpc_user *fl, struct fastrpc_me
 		}
 	}
 
-	spin_unlock(&fl->lock);
+	spin_unlock_irqrestore(&fl->lock, flags);
 
 	if (!map) {
 		dev_err(dev, "map not in list\n");
@@ -2430,6 +2456,7 @@ static int fastrpc_cb_probe(struct platform_device *pdev)
 		dev_err(dev, "%u-bit DMA enable failed\n", dma_bits);
 		return rc;
 	}
+	dma_set_max_seg_size(dev, UINT_MAX);
 
 	return 0;
 }
@@ -2619,38 +2646,8 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 	data->poll_mode_supported = soc_data->poll_mode_supported ||
 		of_machine_get_match(fastrpc_poll_supported_machines);
 
-	switch (domain_id) {
-	case ADSP_DOMAIN_ID:
-	case MDSP_DOMAIN_ID:
-	case SDSP_DOMAIN_ID:
-		/* Unsigned PD offloading is only supported on CDSP and GDSP */
-		data->unsigned_support = false;
-		err = fastrpc_device_register(rdev, data, secure_dsp, domain);
-		if (err)
-			goto err_free_data;
-		break;
-	case CDSP_DOMAIN_ID:
-	case GDSP_DOMAIN_ID:
-		data->unsigned_support = true;
-		/* Create both device nodes so that we can allow both Signed and Unsigned PD */
-		err = fastrpc_device_register(rdev, data, true, domain);
-		if (err)
-			goto err_free_data;
-
-		err = fastrpc_device_register(rdev, data, false, domain);
-		if (err)
-			goto err_deregister_fdev;
-		break;
-	default:
-		err = -EINVAL;
-		goto err_free_data;
-	}
-
 	kref_init(&data->refcount);
 	atomic_set(&data->ctx_seq, 0);
-
-	rdev->dma_mask = &data->dma_mask;
-	dma_set_mask_and_coherent(rdev, DMA_BIT_MASK(32));
 	INIT_LIST_HEAD(&data->users);
 	INIT_LIST_HEAD(&data->invoke_interrupted_mmaps);
 	spin_lock_init(&data->lock);
@@ -2661,7 +2658,34 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 
 	err = of_platform_populate(rdev->of_node, NULL, NULL, rdev);
 	if (err)
-		goto err_deregister_fdev;
+		goto err_free_data;
+
+	switch (domain_id) {
+	case ADSP_DOMAIN_ID:
+	case MDSP_DOMAIN_ID:
+	case SDSP_DOMAIN_ID:
+		/* Unsigned PD offloading is only supported on CDSP and GDSP */
+		data->unsigned_support = false;
+		err = fastrpc_device_register(rdev, data, secure_dsp, domain);
+		if (err)
+			goto err_depopulate;
+		break;
+	case CDSP_DOMAIN_ID:
+	case GDSP_DOMAIN_ID:
+		data->unsigned_support = true;
+		/* Create both device nodes so that we can allow both Signed and Unsigned PD */
+		err = fastrpc_device_register(rdev, data, true, domain);
+		if (err)
+			goto err_depopulate;
+
+		err = fastrpc_device_register(rdev, data, false, domain);
+		if (err)
+			goto err_deregister_fdev;
+		break;
+	default:
+		err = -EINVAL;
+		goto err_depopulate;
+	}
 
 	return 0;
 
@@ -2670,6 +2694,8 @@ err_deregister_fdev:
 		misc_deregister(&data->fdevice->miscdev);
 	if (data->secure_fdevice)
 		misc_deregister(&data->secure_fdevice->miscdev);
+err_depopulate:
+	of_platform_depopulate(rdev);
 
 err_free_data:
 	of_reserved_mem_device_release(rdev);
@@ -2680,13 +2706,17 @@ err_free_data:
 static void fastrpc_notify_users(struct fastrpc_user *user)
 {
 	struct fastrpc_invoke_ctx *ctx;
+	unsigned long flags;
 
-	spin_lock(&user->lock);
+	spin_lock_irqsave(&user->lock, flags);
 	list_for_each_entry(ctx, &user->pending, node) {
 		ctx->retval = -EPIPE;
+		ctx->is_work_done = true;
 		complete(&ctx->work);
+		if (atomic_xchg(&ctx->pending_put, 0))
+			schedule_work(&ctx->put_work);
 	}
-	spin_unlock(&user->lock);
+	spin_unlock_irqrestore(&user->lock, flags);
 }
 
 static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
@@ -2781,7 +2811,8 @@ static int fastrpc_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
 	 * interrupt context so schedule it through a worker thread to
 	 * avoid a kernel BUG.
 	 */
-	schedule_work(&ctx->put_work);
+	if (atomic_xchg(&ctx->pending_put, 0))
+		schedule_work(&ctx->put_work);
 
 	return 0;
 }

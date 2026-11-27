@@ -420,6 +420,8 @@ struct wsa_macro {
 	struct clk *macro;
 	struct clk *dcodec;
 	struct clk *fsgen;
+	struct clk_bulk_data *clks;
+	int num_clks;
 	struct clk_hw hw;
 };
 #define to_wsa_macro(_hw) container_of(_hw, struct wsa_macro, hw)
@@ -2784,13 +2786,9 @@ static int wsa_macro_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	ret = devm_pm_clk_create(dev);
-	if (ret)
-		return ret;
-
-	ret = of_pm_clk_add_clks(dev);
-	if (ret < 0)
-		return ret;
+	wsa->num_clks = devm_clk_bulk_get_all(dev, &wsa->clks);
+	if (wsa->num_clks < 0)
+		return wsa->num_clks;
 
 	pm_runtime_set_autosuspend_delay(dev, 100);
 	pm_runtime_use_autosuspend(dev);
@@ -2834,20 +2832,18 @@ err_rpm_put:
 	return ret;
 }
 
+static void wsa_macro_remove(struct platform_device *pdev)
+{
+	pm_runtime_suspend(&pdev->dev);
+}
+
 static int wsa_macro_runtime_suspend(struct device *dev)
 {
 	struct wsa_macro *wsa = dev_get_drvdata(dev);
-	int ret;
 
 	regcache_cache_only(wsa->regmap, true);
-
-	ret = pm_clk_suspend(dev);
-	if (ret) {
-		regcache_cache_only(wsa->regmap, false);
-		return ret;
-	}
-
 	regcache_mark_dirty(wsa->regmap);
+	clk_bulk_disable_unprepare(wsa->num_clks, wsa->clks);
 
 	return 0;
 }
@@ -2855,9 +2851,9 @@ static int wsa_macro_runtime_suspend(struct device *dev)
 static int wsa_macro_runtime_resume(struct device *dev)
 {
 	struct wsa_macro *wsa = dev_get_drvdata(dev);
-	int ret, sret;
+	int ret;
 
-	ret = pm_clk_resume(dev);
+	ret = clk_bulk_prepare_enable(wsa->num_clks, wsa->clks);
 	if (ret) {
 		regcache_cache_only(wsa->regmap, true);
 		regcache_mark_dirty(wsa->regmap);
@@ -2869,11 +2865,7 @@ static int wsa_macro_runtime_resume(struct device *dev)
 	if (ret) {
 		regcache_cache_only(wsa->regmap, true);
 		regcache_mark_dirty(wsa->regmap);
-		sret = pm_clk_suspend(dev);
-		if (sret)
-			dev_err(dev,
-				"failed to suspend clocks after regcache sync failure: %d\n",
-				sret);
+		clk_bulk_disable_unprepare(wsa->num_clks, wsa->clks);
 		return ret;
 	}
 
@@ -2911,6 +2903,7 @@ static struct platform_driver wsa_macro_driver = {
 		.pm = pm_ptr(&wsa_macro_pm_ops),
 	},
 	.probe = wsa_macro_probe,
+	.remove = wsa_macro_remove,
 };
 
 module_platform_driver(wsa_macro_driver);

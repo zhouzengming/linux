@@ -131,30 +131,56 @@ static inline enum gh_vm_status remap_vm_status(enum gh_rm_vm_status rm_status)
 	}
 }
 
+static void gh_vcpu_update_vm_status(struct gh_vm *ghvm,
+				     enum gh_rm_vm_status new_status)
+{
+	down_write(&ghvm->status_lock);
+	if (ghvm->vm_status == GH_RM_VM_STATUS_RUNNING)
+		ghvm->vm_status = new_status;
+	up_write(&ghvm->status_lock);
+	wake_up(&ghvm->vm_status_wait);
+	wake_up_interruptible(&ghvm->cons_wait);
+}
+
 /**
  * gh_vcpu_check_system() - Check whether VM as a whole is running
  * @vcpu: Pointer to gh_vcpu
+ * @ret_out: Output error code if re-locking or resource check fails
  *
- * Returns true if the VM is alive.
- * Returns false if the vCPU is the VM is not alive (can only be that VM is shutting down).
+ * Drops &vcpu->run_lock before acquiring &ghvm->status_lock to preserve the
+ * strict status_lock -> resources_lock -> run_lock lock hierarchy.
  */
-static bool gh_vcpu_check_system(struct gh_vcpu *vcpu)
+static bool gh_vcpu_check_system(struct gh_vcpu *vcpu, int *ret_out)
 	__must_hold(&vcpu->run_lock)
 {
-	bool ret = true;
+	struct gh_vm *ghvm = vcpu->ghvm;
+	struct gh_vm_exit_info exit_info;
+	enum gh_rm_vm_status vm_status;
 
-	down_read(&vcpu->ghvm->status_lock);
-	if (likely(vcpu->ghvm->vm_status == GH_RM_VM_STATUS_RUNNING))
-		goto out;
+	mutex_unlock(&vcpu->run_lock);
 
-	vcpu->vcpu_run->status.status = remap_vm_status(vcpu->ghvm->vm_status);
-	vcpu->vcpu_run->status.exit_info = vcpu->ghvm->exit_info;
+	down_read(&ghvm->status_lock);
+	vm_status = ghvm->vm_status;
+	if (vm_status != GH_RM_VM_STATUS_RUNNING)
+		exit_info = ghvm->exit_info;
+	up_read(&ghvm->status_lock);
+
+	if (mutex_lock_interruptible(&vcpu->run_lock)) {
+		*ret_out = -ERESTARTSYS;
+		return false;
+	}
+	if (!vcpu->rsc) {
+		*ret_out = -ENODEV;
+		return false;
+	}
+	if (likely(vm_status == GH_RM_VM_STATUS_RUNNING))
+		return true;
+
+	vcpu->vcpu_run->status.status = remap_vm_status(vm_status);
+	vcpu->vcpu_run->status.exit_info = exit_info;
 	vcpu->vcpu_run->exit_reason = GH_VCPU_EXIT_STATUS;
 	vcpu->state = GH_VCPU_SYSTEM_DOWN;
-	ret = false;
-out:
-	up_read(&vcpu->ghvm->status_lock);
-	return ret;
+	return false;
 }
 
 /*
@@ -203,11 +229,11 @@ static int gh_vcpu_run(struct gh_vcpu *vcpu)
 
 	switch (vcpu->state) {
 	case GH_VCPU_UNKNOWN:
-		if (vcpu->ghvm->vm_status != GH_RM_VM_STATUS_RUNNING) {
+		if (READ_ONCE(vcpu->ghvm->vm_status) != GH_RM_VM_STATUS_RUNNING) {
 			/* Check if VM is up. If VM is starting, will block until VM is fully up
 			 * since that thread does down_write.
 			 */
-			if (!gh_vcpu_check_system(vcpu))
+			if (!gh_vcpu_check_system(vcpu, &ret))
 				goto out;
 		}
 		vcpu->state = GH_VCPU_READY;
@@ -245,17 +271,20 @@ static int gh_vcpu_run(struct gh_vcpu *vcpu)
 				break;
 			case GH_VCPU_STATE_POWERED_OFF:
 				if (vcpu->ticket.label == 0) {
-					down_write(&vcpu->ghvm->status_lock);
-					if (vcpu->ghvm->vm_status == GH_RM_VM_STATUS_RUNNING)
-						vcpu->ghvm->vm_status = GH_RM_VM_STATUS_EXITED;
-					up_write(&vcpu->ghvm->status_lock);
-					wake_up(&vcpu->ghvm->vm_status_wait);
-					wake_up_interruptible(&vcpu->ghvm->cons_wait);
+					mutex_unlock(&vcpu->run_lock);
+					gh_vcpu_update_vm_status(vcpu->ghvm,
+								 GH_RM_VM_STATUS_EXITED);
+					if (mutex_lock_interruptible(&vcpu->run_lock))
+						return -ERESTARTSYS;
+					if (!vcpu->rsc) {
+						ret = -ENODEV;
+						goto out;
+					}
 				}
 				/* vcpu might be off because the VM is shut down.
 				 * If so, it won't ever run again: exit back to user
 				 */
-				if (!gh_vcpu_check_system(vcpu))
+				if (!gh_vcpu_check_system(vcpu, &ret))
 					goto out;
 				/* Otherwise, another vcpu will turn it on (e.g. by PSCI)
 				 * and hyp sends an interrupt to wake Linux up.
@@ -269,19 +298,22 @@ static int gh_vcpu_run(struct gh_vcpu *vcpu)
 					goto out;
 				}
 				reinit_completion(&vcpu->ready);
-				if (!gh_vcpu_check_system(vcpu))
+				if (!gh_vcpu_check_system(vcpu, &ret))
 					goto out;
 				break;
 			}
 			case GH_VCPU_STATE_BLOCKED:
 				if (++blocked_spins >= 500) {
-					down_write(&vcpu->ghvm->status_lock);
-					if (vcpu->ghvm->vm_status == GH_RM_VM_STATUS_RUNNING)
-						vcpu->ghvm->vm_status = GH_RM_VM_STATUS_PAUSED;
-					up_write(&vcpu->ghvm->status_lock);
-					wake_up(&vcpu->ghvm->vm_status_wait);
-					wake_up_interruptible(&vcpu->ghvm->cons_wait);
-					if (!gh_vcpu_check_system(vcpu))
+					mutex_unlock(&vcpu->run_lock);
+					gh_vcpu_update_vm_status(vcpu->ghvm,
+								 GH_RM_VM_STATUS_PAUSED);
+					if (mutex_lock_interruptible(&vcpu->run_lock))
+						return -ERESTARTSYS;
+					if (!vcpu->rsc) {
+						ret = -ENODEV;
+						goto out;
+					}
+					if (!gh_vcpu_check_system(vcpu, &ret))
 						goto out;
 				}
 				schedule();

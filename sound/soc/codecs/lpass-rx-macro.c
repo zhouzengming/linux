@@ -667,6 +667,8 @@ struct rx_macro {
 	struct clk *macro;
 	struct clk *dcodec;
 	struct clk *fsgen;
+	struct clk_bulk_data *clks;
+	int num_clks;
 	struct clk_hw hw;
 };
 #define to_rx_macro(_hw) container_of(_hw, struct rx_macro, hw)
@@ -3889,13 +3891,9 @@ static int rx_macro_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	ret = devm_pm_clk_create(dev);
-	if (ret)
-		return ret;
-
-	ret = of_pm_clk_add_clks(dev);
-	if (ret < 0)
-		return ret;
+	rx->num_clks = devm_clk_bulk_get_all(dev, &rx->clks);
+	if (rx->num_clks < 0)
+		return rx->num_clks;
 
 	pm_runtime_set_autosuspend_delay(dev, 100);
 	pm_runtime_use_autosuspend(dev);
@@ -3941,6 +3939,11 @@ err_rpm_put:
 	return ret;
 }
 
+static void rx_macro_remove(struct platform_device *pdev)
+{
+	pm_runtime_suspend(&pdev->dev);
+}
+
 static const struct of_device_id rx_macro_dt_match[] = {
 	{
 		.compatible = "qcom,sc7280-lpass-rx-macro",
@@ -3968,17 +3971,10 @@ MODULE_DEVICE_TABLE(of, rx_macro_dt_match);
 static int rx_macro_runtime_suspend(struct device *dev)
 {
 	struct rx_macro *rx = dev_get_drvdata(dev);
-	int ret;
 
 	regcache_cache_only(rx->regmap, true);
-
-	ret = pm_clk_suspend(dev);
-	if (ret) {
-		regcache_cache_only(rx->regmap, false);
-		return ret;
-	}
-
 	regcache_mark_dirty(rx->regmap);
+	clk_bulk_disable_unprepare(rx->num_clks, rx->clks);
 
 	return 0;
 }
@@ -3988,7 +3984,7 @@ static int rx_macro_runtime_resume(struct device *dev)
 	struct rx_macro *rx = dev_get_drvdata(dev);
 	int ret;
 
-	ret = pm_clk_resume(dev);
+	ret = clk_bulk_prepare_enable(rx->num_clks, rx->clks);
 	if (ret) {
 		regcache_cache_only(rx->regmap, true);
 		regcache_mark_dirty(rx->regmap);
@@ -4000,7 +3996,7 @@ static int rx_macro_runtime_resume(struct device *dev)
 	if (ret) {
 		regcache_cache_only(rx->regmap, true);
 		regcache_mark_dirty(rx->regmap);
-		pm_clk_suspend(dev);
+		clk_bulk_disable_unprepare(rx->num_clks, rx->clks);
 		return ret;
 	}
 
@@ -4019,6 +4015,7 @@ static struct platform_driver rx_macro_driver = {
 		.pm = pm_ptr(&rx_macro_pm_ops),
 	},
 	.probe = rx_macro_probe,
+	.remove = rx_macro_remove,
 };
 
 module_platform_driver(rx_macro_driver);

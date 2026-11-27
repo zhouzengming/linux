@@ -384,25 +384,25 @@
 				};
 
 				cpuss1_fan_t1: fan-trip1 {
-					temperature = <60000>;
+					temperature = <50000>;
 					hysteresis = <5000>;
 					type = "active";
 				};
 
 				cpuss1_fan_t2: fan-trip2 {
-					temperature = <70000>;
+					temperature = <60000>;
 					hysteresis = <5000>;
 					type = "active";
 				};
 
 				cpuss1_fan_t3: fan-trip3 {
-					temperature = <80000>;
+					temperature = <68000>;
 					hysteresis = <5000>;
 					type = "active";
 				};
 
 				cpuss1_fan_t4: fan-trip4 {
-					temperature = <90000>;
+					temperature = <75000>;
 					hysteresis = <5000>;
 					type = "active";
 				};

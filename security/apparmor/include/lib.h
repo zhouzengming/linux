@@ -235,10 +235,14 @@ static inline struct aa_policy *__policy_find(struct list_head *head,
 {
 	struct aa_policy *policy;
 
+	rcu_read_lock();
 	list_for_each_entry_rcu(policy, head, list) {
-		if (!strcmp(policy->name, name))
+		if (!strcmp(policy->name, name)) {
+			rcu_read_unlock();
 			return policy;
+		}
 	}
+	rcu_read_unlock();
 	return NULL;
 }
 
@@ -248,7 +252,7 @@ static inline struct aa_policy *__policy_find(struct list_head *head,
  * @str: string to search for  (NOT NULL)
  * @len: length of match required
  *
- * Requires: rcu_read_lock be held
+ * Requires: rcu_read_lock or namespace mutex be held
  *
  * Returns: unrefcounted policy that match @str or NULL if not found
  *
@@ -260,10 +264,14 @@ static inline struct aa_policy *__policy_strn_find(struct list_head *head,
 {
 	struct aa_policy *policy;
 
+	rcu_read_lock();
 	list_for_each_entry_rcu(policy, head, list) {
-		if (aa_strneq(policy->name, str, len))
+		if (aa_strneq(policy->name, str, len)) {
+			rcu_read_unlock();
 			return policy;
+		}
 	}
+	rcu_read_unlock();
 
 	return NULL;
 }
