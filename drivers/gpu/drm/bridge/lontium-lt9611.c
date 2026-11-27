@@ -563,8 +563,7 @@ static irqreturn_t lt9611_irq_thread_handler(int irq, void *dev_id)
 			dev_info(lt9611->dev, "hdmi cable disconnected\n");
 		}
 
-		if (lt9611->bridge.dev)
-			drm_kms_helper_hotplug_event(lt9611->bridge.dev);
+		drm_bridge_hpd_notify(&lt9611->bridge, new_status);
 	}
 
 	return IRQ_HANDLED;
@@ -1007,6 +1006,7 @@ static void lt9611_bridge_hpd_enable(struct drm_bridge *bridge)
 {
 	struct lt9611 *lt9611 = bridge_to_lt9611(bridge);
 
+	lt9611_power_on(lt9611);
 	lt9611_enable_hpd_interrupts(lt9611);
 }
 
@@ -1328,6 +1328,19 @@ static int lt9611_probe(struct i2c_client *client)
 	ret = lt9611_read_device_rev(lt9611);
 	if (ret) {
 		dev_err(dev, "failed to read chip rev\n");
+		goto err_disable_regulators;
+	}
+
+	/*
+	 * Program lt9611_sys_init_seq (27 MHz XTAL selection, active-low IRQ
+	 * output driver, HPD rising/falling IRQ & debounce, and digital work
+	 * clocks) unconditionally at probe time. Without this, booting
+	 * headless or warm-rebooting while a monitor pulses HPD low entering
+	 * standby leaves HPD interrupts permanently uninitialized.
+	 */
+	ret = lt9611_power_on(lt9611);
+	if (ret) {
+		dev_err(dev, "failed to initialize system registers: %d\n", ret);
 		goto err_disable_regulators;
 	}
 
