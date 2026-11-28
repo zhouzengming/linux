@@ -34,6 +34,31 @@
 	reg = <0x0 0xe6440000 0x0 0x2dd000>;
 };
 
+/*
+ * Reclaim 427 MiB of unused firmware carveouts on FV04 (QCS8550 IoT / Ubuntu):
+ *   - Internal 5G cellular MPSS + DSM + RMTFS + DTB (318 MiB: unused on APQ/Wi-Fi SKU)
+ *   - Bootloader splash framebuffer (43 MiB: unused under headless/KMS U-Boot)
+ *   - Android Trusted UI VM + rings/swiotlb (66 MiB: unused on Linux distro)
+ * Keep node definitions present with status = "disabled" so phandle references
+ * in sm8550.dtsi remain valid while both U-Boot (efi_carve_out_dt_rsv) and
+ * Linux (fdt_scan_reserved_mem) return these pages to normal System RAM.
+ */
+&mpss_mem {
+	status = "disabled";
+};
+
+&q6_mpss_dtb_mem {
+	status = "disabled";
+};
+
+&rmtfs_mem {
+	status = "disabled";
+};
+
+&mpss_dsm_mem {
+	status = "disabled";
+};
+
 &reserved_memory {
 	chipinfo_mem: chipinfo-region@81cf4000 {
 		reg = <0x0 0x81cf4000 0x0 0x1000>;
@@ -43,36 +68,43 @@
 	splash_mem: splash-region@b8000000 {
 		reg = <0x0 0xb8000000 0x0 0x2b00000>;
 		no-map;
+		status = "disabled";
 	};
 
 	trust_ui_vm_mem: trust-ui-vm-region@f3800000 {
 		reg = <0x0 0xf3800000 0x0 0x40ee000>;
 		no-map;
+		status = "disabled";
 	};
 
 	trust_ui_vm_dump: trust-ui-vm-dump-region@f78ee000 {
 		reg = <0x0 0xf78ee000 0x0 0x1000>;
 		no-map;
+		status = "disabled";
 	};
 
 	trust_ui_vm_qrtr: trust-ui-vm-qrtr-region@f78ef000 {
 		reg = <0x0 0xf78ef000 0x0 0x9000>;
 		no-map;
+		status = "disabled";
 	};
 
 	trust_ui_vm_vblk0_ring: trust-ui-vm-vblk0-ring-region@f78f8000 {
 		reg = <0x0 0xf78f8000 0x0 0x4000>;
 		no-map;
+		status = "disabled";
 	};
 
 	trust_ui_vm_vblk1_ring: trust-ui-vm-vblk1-ring-region@f78fc000 {
 		reg = <0x0 0xf78fc000 0x0 0x4000>;
 		no-map;
+		status = "disabled";
 	};
 
 	trust_ui_vm_swiotlb: trust-ui-vm-swiotlb-region@f7900000 {
 		reg = <0x0 0xf7900000 0x0 0x100000>;
 		no-map;
+		status = "disabled";
 	};
 
 	oem_vm_vblk0_ring: oem-vm-vblk0-ring-region@f7afc000 {
