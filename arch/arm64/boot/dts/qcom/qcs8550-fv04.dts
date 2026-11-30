@@ -72,7 +72,7 @@
 
 	fan0: pwm-fan {
 		compatible = "pwm-fan";
-		pwms = <&fan_pwm 0 1000000 0>;
+		pwms = <&fan_pwm 0 40000 0>;
 		fan-supply = <&vreg_fan>;
 		#cooling-cells = <2>;
 		cooling-levels = <0 64 128 192 255>;
@@ -601,6 +601,7 @@
 		interrupts-extended = <&tlmm 156 IRQ_TYPE_EDGE_FALLING>;
 		pinctrl-names = "default";
 		pinctrl-0 = <&lt9611_rst_default>, <&lt9611_irq_default>;
+		lt,ac-mode;
 		#sound-dai-cells = <0>;
 
 		ports {
@@ -1505,6 +1506,7 @@
 			function = "gpio";
 			drive-strength = <2>;
 			bias-disable;
+			input-enable;
 		};
 	};
 
@@ -1512,7 +1514,8 @@
 		pins = "gpio156";
 		function = "gpio";
 		drive-strength = <2>;
-		bias-disable;
+		bias-pull-up;
+		input-enable;
 	};
 };
 
