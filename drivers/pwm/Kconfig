@@ -275,6 +275,7 @@ config PWM_GPIO
 	tristate "GPIO PWM support"
 	depends on GPIOLIB
 	depends on HIGH_RES_TIMERS
+	select IRQ_WORK
 	help
 	  Generic PWM framework driver for software PWM toggling a GPIO pin
 	  from kernel high-resolution timers.

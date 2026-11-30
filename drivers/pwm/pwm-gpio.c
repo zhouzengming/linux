@@ -10,32 +10,58 @@
 
 #include <linux/cleanup.h>
 #include <linux/container_of.h>
+#include <linux/cpumask.h>
 #include <linux/device.h>
 #include <linux/err.h>
 #include <linux/gpio/consumer.h>
 #include <linux/hrtimer.h>
+#include <linux/irq_work.h>
+#include <linux/limits.h>
 #include <linux/math.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
 #include <linux/pwm.h>
+#include <linux/sched/topology.h>
+#include <linux/smp.h>
 #include <linux/spinlock.h>
 #include <linux/time.h>
 #include <linux/types.h>
 
 struct pwm_gpio {
 	struct hrtimer gpio_timer;
+	struct irq_work start_work;
 	struct gpio_desc *gpio;
 	struct pwm_state state;
 	struct pwm_state next_state;
 
-	/* Protect internal state between pwm_ops and hrtimer */
+	/* Protect internal state between pwm_ops, irq_work, and hrtimer */
 	spinlock_t lock;
 
+	int target_cpu;
+	bool starting;
 	bool changing;
 	bool running;
 	bool level;
 };
+
+static int pwm_gpio_select_little_cpu(void)
+{
+	unsigned long best_cap = ULONG_MAX;
+	int best_cpu = -1;
+	int cpu;
+
+	for_each_online_cpu(cpu) {
+		unsigned long cap = arch_scale_cpu_capacity(cpu);
+
+		if (cap < best_cap) {
+			best_cap = cap;
+			best_cpu = cpu;
+		}
+	}
+
+	return best_cpu >= 0 ? best_cpu : raw_smp_processor_id();
+}
 
 static void pwm_gpio_round(struct pwm_state *dest, const struct pwm_state *src)
 {
@@ -71,6 +97,28 @@ static u64 pwm_gpio_toggle(struct pwm_gpio *gpwm, bool level)
 	return level ? state->duty_cycle : state->period - state->duty_cycle;
 }
 
+static void pwm_gpio_start_work(struct irq_work *work)
+{
+	struct pwm_gpio *gpwm = container_of(work, struct pwm_gpio, start_work);
+	u64 next_toggle;
+
+	guard(spinlock_irqsave)(&gpwm->lock);
+
+	if (!gpwm->starting)
+		return;
+	gpwm->starting = false;
+
+	if (gpwm->changing) {
+		gpwm->changing = false;
+		gpwm->state = gpwm->next_state;
+	}
+
+	next_toggle = pwm_gpio_toggle(gpwm, !!gpwm->state.duty_cycle);
+	if (next_toggle)
+		hrtimer_start(&gpwm->gpio_timer, ns_to_ktime(next_toggle),
+			      HRTIMER_MODE_REL_PINNED);
+}
+
 static enum hrtimer_restart pwm_gpio_timer(struct hrtimer *gpio_timer)
 {
 	struct pwm_gpio *gpwm = container_of(gpio_timer, struct pwm_gpio,
@@ -80,6 +128,9 @@ static enum hrtimer_restart pwm_gpio_timer(struct hrtimer *gpio_timer)
 
 	guard(spinlock_irqsave)(&gpwm->lock);
 
+	if (!gpwm->running)
+		return HRTIMER_NORESTART;
+
 	/* Apply new state at end of current period */
 	if (!gpwm->level && gpwm->changing) {
 		gpwm->changing = false;
@@ -87,6 +138,14 @@ static enum hrtimer_restart pwm_gpio_timer(struct hrtimer *gpio_timer)
 		new_level = !!gpwm->state.duty_cycle;
 	} else {
 		new_level = !gpwm->level;
+	}
+
+	if (unlikely(!gpwm->level && new_level &&
+		     raw_smp_processor_id() != gpwm->target_cpu &&
+		     cpu_online(gpwm->target_cpu))) {
+		gpwm->starting = true;
+		irq_work_queue_on(&gpwm->start_work, gpwm->target_cpu);
+		return HRTIMER_NORESTART;
 	}
 
 	next_toggle = pwm_gpio_toggle(gpwm, new_level);
@@ -111,8 +170,24 @@ static int pwm_gpio_apply(struct pwm_chip *chip, struct pwm_device *pwm,
 		return -EINVAL;
 
 	if (!state->enabled) {
+		scoped_guard(spinlock_irqsave, &gpwm->lock) {
+			pwm_gpio_round(&gpwm->state, state);
+			gpwm->starting = false;
+			gpwm->running = false;
+			gpwm->changing = false;
+		}
+
 		hrtimer_cancel(&gpwm->gpio_timer);
-	} else if (!gpwm->running) {
+
+		scoped_guard(spinlock_irqsave, &gpwm->lock) {
+			if (!gpwm->running)
+				gpiod_set_value(gpwm->gpio, invert);
+		}
+
+		return 0;
+	}
+
+	if (!READ_ONCE(gpwm->running)) {
 		int ret;
 
 		/*
@@ -126,25 +201,32 @@ static int pwm_gpio_apply(struct pwm_chip *chip, struct pwm_device *pwm,
 
 	guard(spinlock_irqsave)(&gpwm->lock);
 
-	if (!state->enabled) {
-		pwm_gpio_round(&gpwm->state, state);
-		gpwm->running = false;
-		gpwm->changing = false;
+	gpwm->target_cpu = pwm_gpio_select_little_cpu();
 
-		gpiod_set_value(gpwm->gpio, invert);
-	} else if (gpwm->running) {
+	if (gpwm->running) {
 		pwm_gpio_round(&gpwm->next_state, state);
 		gpwm->changing = true;
 	} else {
-		unsigned long next_toggle;
-
 		pwm_gpio_round(&gpwm->state, state);
 		gpwm->changing = false;
 
-		next_toggle = pwm_gpio_toggle(gpwm, !!state->duty_cycle);
-		if (next_toggle)
-			hrtimer_start(&gpwm->gpio_timer, next_toggle,
-				      HRTIMER_MODE_REL);
+		if (!gpwm->state.duty_cycle ||
+		    gpwm->state.duty_cycle == gpwm->state.period ||
+		    raw_smp_processor_id() == gpwm->target_cpu) {
+			u64 next_toggle;
+
+			gpwm->starting = false;
+			next_toggle = pwm_gpio_toggle(gpwm,
+						      !!gpwm->state.duty_cycle);
+			if (next_toggle)
+				hrtimer_start(&gpwm->gpio_timer,
+					      ns_to_ktime(next_toggle),
+					      HRTIMER_MODE_REL_PINNED);
+		} else {
+			gpwm->running = true;
+			gpwm->starting = true;
+			irq_work_queue_on(&gpwm->start_work, gpwm->target_cpu);
+		}
 	}
 
 	return 0;
@@ -174,6 +256,11 @@ static void pwm_gpio_disable_hrtimer(void *data)
 {
 	struct pwm_gpio *gpwm = data;
 
+	scoped_guard(spinlock_irqsave, &gpwm->lock) {
+		gpwm->starting = false;
+		gpwm->running = false;
+	}
+	irq_work_sync(&gpwm->start_work);
 	hrtimer_cancel(&gpwm->gpio_timer);
 }
 
@@ -206,7 +293,10 @@ static int pwm_gpio_probe(struct platform_device *pdev)
 	chip->ops = &pwm_gpio_ops;
 	chip->atomic = true;
 
-	hrtimer_setup(&gpwm->gpio_timer, pwm_gpio_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+	gpwm->target_cpu = pwm_gpio_select_little_cpu();
+	gpwm->start_work = IRQ_WORK_INIT_HARD(pwm_gpio_start_work);
+	hrtimer_setup(&gpwm->gpio_timer, pwm_gpio_timer, CLOCK_MONOTONIC,
+		      HRTIMER_MODE_REL_PINNED);
 
 	ret = devm_add_action_or_reset(dev, pwm_gpio_disable_hrtimer, gpwm);
 	if (ret)
