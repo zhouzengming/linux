@@ -18,6 +18,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/sysfs.h>
 #include <linux/thermal.h>
+#include <linux/time64.h>
 #include <linux/timer.h>
 
 #define MAX_PWM 255
@@ -62,6 +63,7 @@ struct pwm_fan_ctx {
 	struct hwmon_channel_info fan_channel;
 
 	u64 pwm_duty_cycle_from_stopped;
+	u32 pwm_min_from_stopped;
 	u32 pwm_usec_from_stopped;
 	u8 pwm_shutdown;
 };
@@ -217,6 +219,8 @@ static int  __set_pwm(struct pwm_fan_ctx *ctx, unsigned long pwm)
 		update = state->duty_cycle < ctx->pwm_duty_cycle_from_stopped;
 		if (update)
 			state->duty_cycle = ctx->pwm_duty_cycle_from_stopped;
+		else if (pwm >= MAX_PWM)
+			state->duty_cycle = period;
 		else
 			state->duty_cycle = DIV_ROUND_UP(pwm * (period - 1), MAX_PWM);
 		ret = pwm_apply_might_sleep(ctx->pwm, state);
@@ -225,7 +229,8 @@ static int  __set_pwm(struct pwm_fan_ctx *ctx, unsigned long pwm)
 		ret = pwm_fan_power_on(ctx);
 		if (!ret && update) {
 			pwm = final_pwm;
-			state->duty_cycle = DIV_ROUND_UP(pwm * (period - 1), MAX_PWM);
+			state->duty_cycle = pwm >= MAX_PWM ? period :
+					    DIV_ROUND_UP(pwm * (period - 1), MAX_PWM);
 			usleep_range(ctx->pwm_usec_from_stopped,
 				     ctx->pwm_usec_from_stopped * 2);
 			ret = pwm_apply_might_sleep(ctx->pwm, state);
@@ -308,6 +313,48 @@ out:
 	return ret;
 }
 
+static int pwm_fan_update_period(struct pwm_fan_ctx *ctx, u64 period)
+{
+	struct pwm_state new_state;
+	u64 old_from_stopped;
+	int ret = 0;
+
+	if (period < MAX_PWM + 1 || period > NSEC_PER_SEC)
+		return -EINVAL;
+
+	mutex_lock(&ctx->lock);
+	if (ctx->pwm_state.period == period)
+		goto out;
+
+	new_state = ctx->pwm_state;
+	old_from_stopped = ctx->pwm_duty_cycle_from_stopped;
+
+	new_state.period = period;
+	if (ctx->pwm_min_from_stopped)
+		ctx->pwm_duty_cycle_from_stopped =
+			DIV_ROUND_UP_ULL((u64)ctx->pwm_min_from_stopped *
+					 (period - 1), 100);
+
+	if (ctx->enabled && ctx->pwm_value > 0) {
+		new_state.duty_cycle =
+			ctx->pwm_value >= MAX_PWM ? period :
+			DIV_ROUND_UP_ULL((u64)ctx->pwm_value * (period - 1),
+					 MAX_PWM);
+		ret = pwm_apply_might_sleep(ctx->pwm, &new_state);
+		if (ret) {
+			ctx->pwm_duty_cycle_from_stopped = old_from_stopped;
+			goto out;
+		}
+	} else {
+		new_state.duty_cycle = 0;
+	}
+
+	ctx->pwm_state = new_state;
+out:
+	mutex_unlock(&ctx->lock);
+	return ret;
+}
+
 static int pwm_fan_write(struct device *dev, enum hwmon_sensor_types type,
 			 u32 attr, int channel, long val)
 {
@@ -330,6 +377,11 @@ static int pwm_fan_write(struct device *dev, enum hwmon_sensor_types type,
 			ret = pwm_fan_update_enable(ctx, val);
 
 		return ret;
+	case hwmon_pwm_freq:
+		if (val <= 0 || val > NSEC_PER_SEC / (MAX_PWM + 1))
+			return -EINVAL;
+		return pwm_fan_update_period(ctx,
+					     DIV_ROUND_CLOSEST_ULL(NSEC_PER_SEC, val));
 	default:
 		return -EOPNOTSUPP;
 	}
@@ -351,6 +403,13 @@ static int pwm_fan_read(struct device *dev, enum hwmon_sensor_types type,
 		case hwmon_pwm_enable:
 			*val = ctx->enable_mode;
 			return 0;
+		case hwmon_pwm_freq:
+			mutex_lock(&ctx->lock);
+			*val = ctx->pwm_state.period ?
+			       DIV_ROUND_CLOSEST_ULL(NSEC_PER_SEC,
+						     ctx->pwm_state.period) : 0;
+			mutex_unlock(&ctx->lock);
+			return 0;
 		}
 		return -EOPNOTSUPP;
 	case hwmon_fan:
@@ -361,6 +420,46 @@ static int pwm_fan_read(struct device *dev, enum hwmon_sensor_types type,
 		return -ENOTSUPP;
 	}
 }
+
+static ssize_t pwm1_period_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct pwm_fan_ctx *ctx = dev_get_drvdata(dev);
+	u64 period;
+
+	mutex_lock(&ctx->lock);
+	period = ctx->pwm_state.period;
+	mutex_unlock(&ctx->lock);
+
+	return sysfs_emit(buf, "%llu\n", period);
+}
+
+static ssize_t pwm1_period_store(struct device *dev,
+				 struct device_attribute *attr,
+				 const char *buf, size_t count)
+{
+	struct pwm_fan_ctx *ctx = dev_get_drvdata(dev);
+	u64 period;
+	int ret;
+
+	ret = kstrtou64(buf, 10, &period);
+	if (ret)
+		return ret;
+
+	ret = pwm_fan_update_period(ctx, period);
+	if (ret)
+		return ret;
+
+	return count;
+}
+
+static DEVICE_ATTR_RW(pwm1_period);
+
+static struct attribute *pwm_fan_attrs[] = {
+	&dev_attr_pwm1_period.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(pwm_fan);
 
 static umode_t pwm_fan_is_visible(const void *data,
 				  enum hwmon_sensor_types type,
@@ -623,7 +722,9 @@ static int pwm_fan_probe(struct platform_device *pdev)
 	if (!channels)
 		return -ENOMEM;
 
-	channels[0] = HWMON_CHANNEL_INFO(pwm, HWMON_PWM_INPUT | HWMON_PWM_ENABLE);
+	channels[0] = HWMON_CHANNEL_INFO(pwm,
+					 HWMON_PWM_INPUT | HWMON_PWM_ENABLE |
+					 HWMON_PWM_FREQ);
 
 	for (i = 0; i < ctx->tach_count; i++) {
 		struct pwm_fan_tach *tach = &ctx->tachs[i];
@@ -668,6 +769,7 @@ static int pwm_fan_probe(struct platform_device *pdev)
 	ret = device_property_read_u32(dev, "fan-stop-to-start-percent",
 				       &pwm_min_from_stopped);
 	if (!ret && pwm_min_from_stopped) {
+		ctx->pwm_min_from_stopped = pwm_min_from_stopped;
 		ctx->pwm_duty_cycle_from_stopped =
 			DIV_ROUND_UP_ULL(pwm_min_from_stopped *
 					 (ctx->pwm_state.period - 1),
@@ -682,7 +784,8 @@ static int pwm_fan_probe(struct platform_device *pdev)
 	ctx->info.info = channels;
 
 	hwmon = devm_hwmon_device_register_with_info(dev, "pwmfan",
-						     ctx, &ctx->info, NULL);
+						     ctx, &ctx->info,
+						     pwm_fan_groups);
 	if (IS_ERR(hwmon)) {
 		dev_err(dev, "Failed to register hwmon device\n");
 		return PTR_ERR(hwmon);
