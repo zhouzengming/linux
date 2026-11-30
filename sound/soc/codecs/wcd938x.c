@@ -485,6 +485,10 @@ static int wcd938x_codec_hphl_dac_event(struct snd_soc_dapm_widget *w,
 				WCD938X_HPH_RES_DIV_MASK, 0x02);
 		if (wcd938x->comp1_enable) {
 			snd_soc_component_write_field(component,
+					WCD938X_HPH_L_EN,
+					WCD938X_GAIN_SRC_SEL_MASK,
+					WCD938X_GAIN_SRC_SEL_COMPANDER);
+			snd_soc_component_write_field(component,
 				WCD938X_DIGITAL_CDC_COMP_CTL_0,
 				WCD938X_HPHL_COMP_EN_MASK, 1);
 			/* 5msec compander delay as per HW requirement */
@@ -506,7 +510,7 @@ static int wcd938x_codec_hphl_dac_event(struct snd_soc_dapm_widget *w,
 		break;
 	case SND_SOC_DAPM_POST_PMD:
 		snd_soc_component_write_field(component,
-			WCD938X_HPH_NEW_INT_RDAC_HD2_CTL_R,
+			WCD938X_HPH_NEW_INT_RDAC_HD2_CTL_L,
 			WCD938X_HPH_RES_DIV_MASK, 0x1);
 		break;
 	}
@@ -538,6 +542,10 @@ static int wcd938x_codec_hphr_dac_event(struct snd_soc_dapm_widget *w,
 				WCD938X_HPH_NEW_INT_RDAC_HD2_CTL_R,
 				WCD938X_HPH_RES_DIV_MASK, 0x02);
 		if (wcd938x->comp2_enable) {
+			snd_soc_component_write_field(component,
+					WCD938X_HPH_R_EN,
+					WCD938X_GAIN_SRC_SEL_MASK,
+					WCD938X_GAIN_SRC_SEL_COMPANDER);
 			snd_soc_component_write_field(component,
 				WCD938X_DIGITAL_CDC_COMP_CTL_0,
 				WCD938X_HPHR_COMP_EN_MASK, 1);

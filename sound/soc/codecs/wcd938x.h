@@ -206,6 +206,7 @@
 #define WCD938X_HPH_L_ATEST                     (0x30D5)
 #define WCD938X_HPH_R_EN                        (0x30D6)
 #define WCD938X_GAIN_SRC_SEL_MASK		BIT(5)
+#define WCD938X_GAIN_SRC_SEL_COMPANDER		0
 #define WCD938X_GAIN_SRC_SEL_REGISTER		1
 #define WCD938X_HPH_R_TEST                      (0x30D7)
 #define WCD938X_HPH_R_ATEST                     (0x30D8)
