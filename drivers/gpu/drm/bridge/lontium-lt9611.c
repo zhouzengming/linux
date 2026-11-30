@@ -10,10 +10,12 @@
 #include <linux/interrupt.h>
 #include <linux/media-bus-format.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of_graph.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
+#include <linux/workqueue.h>
 
 #include <sound/hdmi-codec.h>
 
@@ -64,6 +66,11 @@ struct lt9611 {
 	bool power_on;
 	bool sleep;
 	bool edid_valid;
+	bool video_on;
+
+	unsigned int pcr_m;
+	struct mutex ocm_lock;
+	struct delayed_work pcr_work;
 
 	struct regulator_bulk_data supplies[2];
 
@@ -76,25 +83,93 @@ struct lt9611 {
 
 #define LT9611_PAGE_CONTROL	0xff
 
-static const struct regmap_range_cfg lt9611_ranges[] = {
-	{
-		.name = "register_range",
-		.range_min =  0,
-		.range_max = 0x85ff,
-		.selector_reg = LT9611_PAGE_CONTROL,
-		.selector_mask = 0xff,
-		.selector_shift = 0,
-		.window_start = 0,
-		.window_len = 0x100,
-	},
-};
+/*
+ * LT9611's page selector register (0xff) is write-only. Using regmap_range_cfg
+ * without caching causes _regmap_select_page() -> _regmap_update_bits() to read
+ * 0xff on the currently active bank first; when live MIPI status at 0x83ff
+ * happens to read back as 0x80, regmap skips writing {0xff, 0x80} and writes
+ * 0x8011 PCR reset values (0x5a/0xfa) directly into 0x8311 (h_total MSB).
+ * Always issue page selection + register access atomically via i2c_transfer().
+ */
+static int lt9611_regmap_read(void *context, unsigned int reg, unsigned int *val)
+{
+	struct lt9611 *lt9611 = context;
+	struct i2c_client *client = lt9611->client;
+	u8 page_buf[2] = { LT9611_PAGE_CONTROL, (reg >> 8) & 0xff };
+	u8 reg_buf = reg & 0xff;
+	u8 val_buf = 0;
+	struct i2c_msg msgs[3] = {
+		{
+			.addr = client->addr,
+			.flags = 0,
+			.len = sizeof(page_buf),
+			.buf = page_buf,
+		},
+		{
+			.addr = client->addr,
+			.flags = 0,
+			.len = 1,
+			.buf = &reg_buf,
+		},
+		{
+			.addr = client->addr,
+			.flags = I2C_M_RD,
+			.len = 1,
+			.buf = &val_buf,
+		},
+	};
+	int ret;
+
+	ret = i2c_transfer(client->adapter, msgs, ARRAY_SIZE(msgs));
+	if (ret != ARRAY_SIZE(msgs))
+		return ret < 0 ? ret : -EIO;
+
+	*val = val_buf;
+	return 0;
+}
+
+static int lt9611_regmap_write(void *context, unsigned int reg, unsigned int val)
+{
+	struct lt9611 *lt9611 = context;
+	struct i2c_client *client = lt9611->client;
+	u8 page_buf[2] = { LT9611_PAGE_CONTROL, (reg >> 8) & 0xff };
+	u8 write_buf[2] = { reg & 0xff, val & 0xff };
+	struct i2c_msg msgs[2] = {
+		{
+			.addr = client->addr,
+			.flags = 0,
+			.len = sizeof(page_buf),
+			.buf = page_buf,
+		},
+		{
+			.addr = client->addr,
+			.flags = 0,
+			.len = sizeof(write_buf),
+			.buf = write_buf,
+		},
+	};
+	int ret;
+
+	ret = i2c_transfer(client->adapter, msgs, ARRAY_SIZE(msgs));
+	if (ret != ARRAY_SIZE(msgs))
+		return ret < 0 ? ret : -EIO;
+
+	return 0;
+}
+
+static bool lt9611_readable_reg(struct device *dev, unsigned int reg)
+{
+	return reg >= 0x8000 && reg <= 0x85ff &&
+	       (reg & 0xff) != LT9611_PAGE_CONTROL;
+}
 
 static const struct regmap_config lt9611_regmap_config = {
-	.reg_bits = 8,
+	.reg_bits = 16,
 	.val_bits = 8,
-	.max_register = 0xffff,
-	.ranges = lt9611_ranges,
-	.num_ranges = ARRAY_SIZE(lt9611_ranges),
+	.max_register = 0x85ff,
+	.readable_reg = lt9611_readable_reg,
+	.reg_read = lt9611_regmap_read,
+	.reg_write = lt9611_regmap_write,
 };
 
 static struct lt9611 *bridge_to_lt9611(struct drm_bridge *bridge)
@@ -206,10 +281,15 @@ static int lt9611_multi_write_retry(struct lt9611 *lt9611,
 static int lt9611_mipi_input_analog(struct lt9611 *lt9611)
 {
 	const struct reg_sequence reg_cfg[] = {
-		{ 0x8106, 0x40 }, /* port A rx current */
+		{ 0x8102, 0x12 }, /* enable mipi rx */
+		{ 0x8106, 0x40 }, /* port A high-speed rx bias current */
+		{ 0x8107, 0x3f }, /* port A 5-lane hs termination / bias */
+		{ 0x8108, 0x3f },
 		{ 0x810a, 0xfe }, /* port A ldo voltage set */
 		{ 0x810b, 0xbf }, /* enable port A lprx */
-		{ 0x8111, 0x40 }, /* port B rx current */
+		{ 0x8111, 0x40 }, /* port B high-speed rx bias current */
+		{ 0x8112, 0x3f }, /* port B 5-lane hs termination / bias */
+		{ 0x8113, 0x3f },
 		{ 0x8115, 0xfe }, /* port B ldo voltage set */
 		{ 0x8116, 0xbf }, /* enable port B lprx */
 
@@ -217,7 +297,7 @@ static int lt9611_mipi_input_analog(struct lt9611 *lt9611)
 		{ 0x8120, 0x03 }, /* PortB clk lane with-LP mode */
 	};
 
-	return regmap_multi_reg_write(lt9611->regmap, reg_cfg, ARRAY_SIZE(reg_cfg));
+	return lt9611_multi_write_retry(lt9611, reg_cfg, ARRAY_SIZE(reg_cfg));
 }
 
 static int lt9611_mipi_input_digital(struct lt9611 *lt9611,
@@ -296,10 +376,19 @@ static void lt9611_mipi_video_setup(struct lt9611 *lt9611,
 	regmap_write(lt9611->regmap, 0x831b, (u8)(hsync_porch % 256));
 }
 
+static void lt9611_pcr_start(struct lt9611 *lt9611)
+{
+	regmap_write(lt9611->regmap, 0x8326, lt9611->pcr_m & 0x7f);
+
+	/* pcr rst */
+	regmap_write(lt9611->regmap, 0x8011, 0x5a);
+	regmap_write(lt9611->regmap, 0x8011, 0xfa);
+}
+
 static void lt9611_pcr_setup(struct lt9611 *lt9611, const struct drm_display_mode *mode, unsigned int postdiv)
 {
 	unsigned int pcr_m = mode->clock * 5 * postdiv / 27000;
-	const struct reg_sequence reg_cfg[] = {
+	struct reg_sequence reg_cfg[] = {
 		{ 0x830b, 0x01 },
 		{ 0x830c, 0x10 },
 		{ 0x8348, 0x00 },
@@ -307,7 +396,7 @@ static void lt9611_pcr_setup(struct lt9611 *lt9611, const struct drm_display_mod
 
 		/* stage 1 */
 		{ 0x8321, 0x4a },
-		{ 0x8324, 0x71 },
+		{ 0x8324, 0x31 },
 		{ 0x8325, 0x30 },
 		{ 0x832a, 0x01 },
 
@@ -315,10 +404,18 @@ static void lt9611_pcr_setup(struct lt9611 *lt9611, const struct drm_display_mod
 		{ 0x834a, 0x40 },
 
 		/* MK limit */
-		{ 0x832d, 0x38 },
+		{ 0x832d, 0x40 },
 		{ 0x8331, 0x08 },
 	};
 	u8 pol = 0x10;
+
+	lt9611->pcr_m = pcr_m;
+
+	if (mode->clock > 150000) {
+		reg_cfg[5].def = 0x72;
+		reg_cfg[6].def = 0x00;
+		reg_cfg[8].def = 0x10;
+	}
 
 	if (mode->flags & DRM_MODE_FLAG_NHSYNC)
 		pol |= 0x2;
@@ -341,16 +438,14 @@ static void lt9611_pcr_setup(struct lt9611 *lt9611, const struct drm_display_mod
 		regmap_write(lt9611->regmap, 0x8349, hact % 256);
 	}
 
-	regmap_write(lt9611->regmap, 0x8326, pcr_m);
-
-	/* pcr rst */
-	regmap_write(lt9611->regmap, 0x8011, 0x5a);
-	regmap_write(lt9611->regmap, 0x8011, 0xfa);
+	lt9611_pcr_start(lt9611);
 }
 
 static int lt9611_pll_setup(struct lt9611 *lt9611, const struct drm_display_mode *mode, unsigned int *postdiv)
 {
 	unsigned int pclk = mode->clock;
+	unsigned int pcr_m, lock_val = 0;
+	int i;
 	const struct reg_sequence reg_cfg[] = {
 		/* txpll init */
 		{ 0x8123, 0x40 },
@@ -378,6 +473,14 @@ static int lt9611_pll_setup(struct lt9611 *lt9611, const struct drm_display_mode
 		*postdiv = 4;
 	}
 
+	pcr_m = (pclk * 5 * (*postdiv)) / 27000;
+	lt9611->pcr_m = pcr_m;
+
+	/* Hold manual pcr_m (bit 7 = 1) while calibrating and locking TX PLL */
+	regmap_write(lt9611->regmap, 0x832d, 0x40);
+	regmap_write(lt9611->regmap, 0x8331, 0x08);
+	regmap_write(lt9611->regmap, 0x8326, 0x80 | (pcr_m & 0x7f));
+
 	/*
 	 * first divide pclk by 2 first
 	 *  - write divide by 64k to 19:16 bits which means shift by 17
@@ -391,8 +494,29 @@ static int lt9611_pll_setup(struct lt9611 *lt9611, const struct drm_display_mode
 	regmap_write(lt9611->regmap, 0x82de, 0x20);
 	regmap_write(lt9611->regmap, 0x82de, 0xe0);
 
+	regmap_write(lt9611->regmap, 0x8011, 0x5a);
+	regmap_write(lt9611->regmap, 0x8011, 0xfa);
+	regmap_write(lt9611->regmap, 0x8018, 0xdc);
+	regmap_write(lt9611->regmap, 0x8018, 0xfc);
 	regmap_write(lt9611->regmap, 0x8016, 0xf1);
 	regmap_write(lt9611->regmap, 0x8016, 0xf3);
+
+	regmap_write(lt9611->regmap, 0x8016, 0xe3);
+	regmap_write(lt9611->regmap, 0x8016, 0xf3);
+
+	for (i = 0; i < 5; i++) {
+		usleep_range(5000, 10000);
+		if (!lt9611_reg_read_retry(lt9611, 0x8215, &lock_val) &&
+		    (lock_val & 0x80))
+			break;
+
+		regmap_write(lt9611->regmap, 0x8011, 0x5a);
+		regmap_write(lt9611->regmap, 0x8011, 0xfa);
+		regmap_write(lt9611->regmap, 0x8018, 0xdc);
+		regmap_write(lt9611->regmap, 0x8018, 0xfc);
+		regmap_write(lt9611->regmap, 0x8016, 0xf1);
+		regmap_write(lt9611->regmap, 0x8016, 0xf3);
+	}
 
 	return 0;
 }
@@ -416,6 +540,7 @@ static int lt9611_read_video_check(struct lt9611 *lt9611, unsigned int reg)
 static int lt9611_video_check(struct lt9611 *lt9611)
 {
 	u32 v_total, vactive, hactive_a, hactive_b, h_total_sysclk;
+	unsigned int pll_lock = 0, pcr_mk = 0;
 	int temp;
 
 	/* top module video check */
@@ -450,9 +575,13 @@ static int lt9611_video_check(struct lt9611 *lt9611)
 		goto end;
 	hactive_b = temp / 3;
 
+	lt9611_reg_read_retry(lt9611, 0x8215, &pll_lock);
+	lt9611_reg_read_retry(lt9611, 0x8397, &pcr_mk);
+
 	dev_info(lt9611->dev,
-		 "video check: hactive_a=%d, hactive_b=%d, vactive=%d, v_total=%d, h_total_sysclk=%d\n",
-		 hactive_a, hactive_b, vactive, v_total, h_total_sysclk);
+		 "video check: hactive_a=%d, hactive_b=%d, vactive=%d, v_total=%d, h_total_sysclk=%d, pll_lock=0x%02x, pcr_mk=0x%02x\n",
+		 hactive_a, hactive_b, vactive, v_total, h_total_sysclk,
+		 pll_lock, pcr_mk);
 
 	return 0;
 
@@ -489,12 +618,14 @@ static void lt9611_hdmi_tx_phy(struct lt9611 *lt9611)
 		{ 0x8144, 0x0a },
 	};
 
-	/* HDMI AC mode */
+	/* HDMI AC mode (0x8131 = reg_cfg[1], NOT reg_cfg[2] 0x8132) */
 	if (lt9611->ac_mode)
-		reg_cfg[2].def = 0x73;
+		reg_cfg[1].def = 0x73;
 
 	regmap_multi_reg_write(lt9611->regmap, reg_cfg, ARRAY_SIZE(reg_cfg));
 }
+
+static int lt9611_read_edid(struct lt9611 *lt9611);
 
 static irqreturn_t lt9611_irq_thread_handler(int irq, void *dev_id)
 {
@@ -531,13 +662,17 @@ static irqreturn_t lt9611_irq_thread_handler(int irq, void *dev_id)
 	connected = !!(hpd_val & (BIT(2) | BIT(0)));
 
 	/*
-	 * Many HDMI monitors pulse HPD low for ~500-700 ms when entering or
-	 * waking from DPMS standby. Debounce sub-900 ms HPD low glitches on an
-	 * already-connected sink so we neither tear down active video right
-	 * after wakeup nor churn connector state while DPMS Off.
+	 * Many HDMI monitors pulse HPD low for 0.5-2.0 s when scanning inputs
+	 * or entering DPMS standby, and some monitors hold HPD low continuously
+	 * throughout DPMS standby while keeping DDC (+5V EDID EEPROM at 0x50)
+	 * powered. Debounce transient HPD pulses, and when already in DPMS
+	 * sleep, verify via DDC whether the sink is genuinely unplugged before
+	 * tearing down the connector (which would prevent mouse/keyboard wake).
 	 */
 	if (!connected && lt9611->status == connector_status_connected) {
-		for (i = 0; i < 18; i++) {
+		int max_polls = lt9611->sleep ? 30 : 18;
+
+		for (i = 0; i < max_polls; i++) {
 			msleep(50);
 			if (!lt9611_reg_read_retry(lt9611, 0x825e, &hpd_val) &&
 			    (hpd_val & (BIT(2) | BIT(0)))) {
@@ -549,6 +684,12 @@ static irqreturn_t lt9611_irq_thread_handler(int irq, void *dev_id)
 					(i + 1) * 50);
 				break;
 			}
+		}
+
+		if (!connected && lt9611->sleep && !lt9611_read_edid(lt9611)) {
+			connected = true;
+			dev_info(lt9611->dev,
+				 "HPD low during DPMS sleep but DDC EDID responsive; keeping connected for wakeup\n");
 		}
 	}
 
@@ -595,7 +736,7 @@ static void lt9611_sleep_setup(struct lt9611 *lt9611)
 	static const struct reg_sequence sleep_setup[] = {
 		{ 0x8102, 0x48 }, /* MIPI Rx power down */
 		{ 0x8123, 0x80 }, /* TX PLL power down */
-		{ 0x8130, 0x00 }, /* HDMI TX PHY power down */
+		{ 0x8130, 0x6a }, /* Disable TMDS output, keep TX PHY bias */
 	};
 
 	lt9611_multi_write_retry(lt9611, sleep_setup, ARRAY_SIZE(sleep_setup));
@@ -700,6 +841,10 @@ lt9611_bridge_detect(struct drm_bridge *bridge, struct drm_connector *connector)
 	}
 
 	connected = reg_val & (BIT(2) | BIT(0));
+	if (!connected && lt9611->sleep &&
+	    lt9611->status == connector_status_connected &&
+	    !lt9611_read_edid(lt9611))
+		connected = 1;
 
 	lt9611->status = connected ? connector_status_connected :
 				     connector_status_disconnected;
@@ -713,6 +858,10 @@ static int lt9611_read_edid(struct lt9611 *lt9611)
 	unsigned int temp = 0;
 	int ret = 0;
 	int i, j, poll;
+
+	ret = lt9611_reg_write_retry(lt9611, 0x80ee, 0x01);
+	if (ret)
+		return ret;
 
 	ret = lt9611_reg_write_retry(lt9611, 0x8503, 0xc9);
 	if (ret)
@@ -827,6 +976,27 @@ lt9611_get_edid_block(void *data, u8 *buf, unsigned int block, size_t len)
 	return 0;
 }
 
+static void lt9611_pcr_work_fn(struct work_struct *work)
+{
+	struct lt9611 *lt9611 = container_of(work, struct lt9611, pcr_work.work);
+
+	mutex_lock(&lt9611->ocm_lock);
+	if (!lt9611->video_on) {
+		mutex_unlock(&lt9611->ocm_lock);
+		return;
+	}
+	regmap_write(lt9611->regmap, 0x80ee, 0x01);
+	lt9611_pcr_start(lt9611);
+	mutex_unlock(&lt9611->ocm_lock);
+
+	msleep(400);
+
+	mutex_lock(&lt9611->ocm_lock);
+	if (lt9611->video_on)
+		lt9611_video_check(lt9611);
+	mutex_unlock(&lt9611->ocm_lock);
+}
+
 /* bridge funcs */
 static void lt9611_bridge_atomic_enable(struct drm_bridge *bridge,
 					struct drm_atomic_commit *state)
@@ -852,28 +1022,41 @@ static void lt9611_bridge_atomic_enable(struct drm_bridge *bridge,
 
 	mode = &crtc_state->adjusted_mode;
 
+	cancel_delayed_work_sync(&lt9611->pcr_work);
+
+	mutex_lock(&lt9611->ocm_lock);
+
+	lt9611->power_on = false;
+	if (lt9611_power_on(lt9611)) {
+		dev_err(lt9611->dev, "power on failed\n");
+		mutex_unlock(&lt9611->ocm_lock);
+		return;
+	}
+
+	lt9611_mipi_input_analog(lt9611);
 	lt9611_mipi_input_digital(lt9611, mode);
 	lt9611_pll_setup(lt9611, mode, &postdiv);
 	lt9611_mipi_video_setup(lt9611, mode);
 	lt9611_pcr_setup(lt9611, mode, postdiv);
 
-	lt9611->power_on = false;
-	if (lt9611_power_on(lt9611)) {
-		dev_err(lt9611->dev, "power on failed\n");
-		return;
-	}
-
-	lt9611_mipi_input_analog(lt9611);
 	drm_atomic_helper_connector_hdmi_update_infoframes(connector, state);
 	lt9611_hdmi_tx_digital(lt9611, connector->display_info.is_hdmi);
 	lt9611_hdmi_tx_phy(lt9611);
 
-	msleep(500);
-
-	lt9611_video_check(lt9611);
+	msleep(50);
 
 	/* Enable HDMI output */
 	lt9611_reg_write_retry(lt9611, 0x8130, 0xea);
+	lt9611->video_on = true;
+
+	mutex_unlock(&lt9611->ocm_lock);
+
+	/*
+	 * msm_atomic_commit_tail() flushes DPU INTF_2 after bridge
+	 * atomic_enable returns. Re-strobe PCR reset once live MIPI video is
+	 * streaming so phase recovery locks cleanly at high pixel clocks.
+	 */
+	schedule_delayed_work(&lt9611->pcr_work, msecs_to_jiffies(100));
 }
 
 static void lt9611_bridge_atomic_disable(struct drm_bridge *bridge,
@@ -882,17 +1065,26 @@ static void lt9611_bridge_atomic_disable(struct drm_bridge *bridge,
 	struct lt9611 *lt9611 = bridge_to_lt9611(bridge);
 	int ret;
 
+	lt9611->video_on = false;
+	cancel_delayed_work_sync(&lt9611->pcr_work);
+
+	mutex_lock(&lt9611->ocm_lock);
+
 	/* Disable HDMI output */
 	ret = lt9611_reg_write_retry(lt9611, 0x8130, 0x6a);
 	if (ret) {
-		dev_err(lt9611->dev, "video on failed\n");
+		dev_err(lt9611->dev, "video off failed\n");
+		mutex_unlock(&lt9611->ocm_lock);
 		return;
 	}
 
 	if (lt9611_power_off(lt9611)) {
-		dev_err(lt9611->dev, "power on failed\n");
+		dev_err(lt9611->dev, "power off failed\n");
+		mutex_unlock(&lt9611->ocm_lock);
 		return;
 	}
+
+	mutex_unlock(&lt9611->ocm_lock);
 }
 
 static struct mipi_dsi_device *lt9611_attach_dsi(struct lt9611 *lt9611,
@@ -968,8 +1160,11 @@ static void lt9611_bridge_atomic_pre_enable(struct drm_bridge *bridge,
 		{ 0x8011, 0xfa },
 	};
 
-	if (!lt9611->sleep)
+	mutex_lock(&lt9611->ocm_lock);
+	if (!lt9611->sleep) {
+		mutex_unlock(&lt9611->ocm_lock);
 		return;
+	}
 
 	if (lt9611_multi_write_retry(lt9611, reg_cfg, ARRAY_SIZE(reg_cfg))) {
 		int err = lt9611_multi_write_retry(lt9611, reg_cfg,
@@ -983,6 +1178,7 @@ static void lt9611_bridge_atomic_pre_enable(struct drm_bridge *bridge,
 
 	lt9611->power_on = false;
 	lt9611->sleep = false;
+	mutex_unlock(&lt9611->ocm_lock);
 }
 
 static void lt9611_bridge_atomic_post_disable(struct drm_bridge *bridge,
@@ -990,7 +1186,9 @@ static void lt9611_bridge_atomic_post_disable(struct drm_bridge *bridge,
 {
 	struct lt9611 *lt9611 = bridge_to_lt9611(bridge);
 
+	mutex_lock(&lt9611->ocm_lock);
 	lt9611_sleep_setup(lt9611);
+	mutex_unlock(&lt9611->ocm_lock);
 }
 
 static const struct drm_edid *lt9611_bridge_edid_read(struct drm_bridge *bridge,
@@ -1291,13 +1489,17 @@ static int lt9611_probe(struct i2c_client *client)
 	if (IS_ERR(lt9611))
 		return PTR_ERR(lt9611);
 
+	mutex_init(&lt9611->ocm_lock);
+	INIT_DELAYED_WORK(&lt9611->pcr_work, lt9611_pcr_work_fn);
+
 	lt9611->dev = dev;
 	lt9611->client = client;
 	lt9611->sleep = false;
 	lt9611->edid_valid = false;
 	lt9611->status = connector_status_unknown;
 
-	lt9611->regmap = devm_regmap_init_i2c(client, &lt9611_regmap_config);
+	lt9611->regmap = devm_regmap_init(dev, NULL, lt9611,
+					  &lt9611_regmap_config);
 	if (IS_ERR(lt9611->regmap)) {
 		dev_err(lt9611->dev, "regmap i2c init failed\n");
 		return PTR_ERR(lt9611->regmap);
@@ -1394,6 +1596,8 @@ static int lt9611_probe(struct i2c_client *client)
 	return 0;
 
 err_remove_bridge:
+	lt9611->video_on = false;
+	cancel_delayed_work_sync(&lt9611->pcr_work);
 	drm_bridge_remove(&lt9611->bridge);
 
 err_disable_regulators:
@@ -1411,6 +1615,8 @@ static void lt9611_remove(struct i2c_client *client)
 	struct lt9611 *lt9611 = i2c_get_clientdata(client);
 
 	disable_irq(client->irq);
+	lt9611->video_on = false;
+	cancel_delayed_work_sync(&lt9611->pcr_work);
 	drm_bridge_remove(&lt9611->bridge);
 
 	regulator_bulk_disable(ARRAY_SIZE(lt9611->supplies), lt9611->supplies);
