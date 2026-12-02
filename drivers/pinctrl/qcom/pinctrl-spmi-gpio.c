@@ -161,6 +161,7 @@ enum pmic_gpio_func_index {
 struct pmic_gpio_pad {
 	u16		base;
 	bool		is_enabled;
+	bool		is_reserved;
 	bool		out_value;
 	bool		have_buffer;
 	bool		output_enabled;
@@ -316,6 +317,8 @@ static int pmic_gpio_set_mux(struct pinctrl_dev *pctldev, unsigned function,
 	}
 
 	pad = pctldev->desc->pins[pin].drv_data;
+	if (pad->is_reserved)
+		return -EBUSY;
 	/*
 	 * Non-LV/MV subtypes only support 2 special functions,
 	 * offsetting the dtestx function values by 2
@@ -392,6 +395,8 @@ static int pmic_gpio_config_get(struct pinctrl_dev *pctldev,
 	unsigned arg;
 
 	pad = pctldev->desc->pins[pin].drv_data;
+	if (pad->is_reserved)
+		return -EINVAL;
 
 	switch (param) {
 	case PIN_CONFIG_DRIVE_PUSH_PULL:
@@ -486,6 +491,8 @@ static int pmic_gpio_config_set(struct pinctrl_dev *pctldev, unsigned int pin,
 	int i, ret;
 
 	pad = pctldev->desc->pins[pin].drv_data;
+	if (pad->is_reserved)
+		return -EBUSY;
 
 	pad->is_enabled = true;
 	for (i = 0; i < nconfs; i++) {
@@ -676,6 +683,11 @@ static void pmic_gpio_config_dbg_show(struct pinctrl_dev *pctldev,
 	pad = pctldev->desc->pins[pin].drv_data;
 
 	seq_printf(s, " gpio%-2d:", pin + PMIC_GPIO_PHYSICAL_OFFSET);
+
+	if (pad->is_reserved) {
+		seq_puts(s, " [reserved]");
+		return;
+	}
 
 	val = pmic_gpio_read(state, pad, PMIC_GPIO_REG_EN_CTL);
 
@@ -1102,8 +1114,8 @@ static int pmic_gpio_probe(struct platform_device *pdev)
 	struct pmic_gpio_state *state;
 	struct gpio_irq_chip *girq;
 	const struct spmi_device *parent_spmi_dev;
-	int ret, npins, i;
-	u32 reg;
+	int ret, npins, i, n_rsv;
+	u32 reg, rsv_start, rsv_count;
 
 	ret = of_property_read_u32(dev->of_node, "reg", &reg);
 	if (ret < 0) {
@@ -1150,6 +1162,22 @@ static int pmic_gpio_probe(struct platform_device *pdev)
 	pctrldesc->custom_conf_items = pmic_conf_items;
 #endif
 
+	n_rsv = of_property_count_u32_elems(dev->of_node, "gpio-reserved-ranges");
+	for (i = 0; n_rsv > 1 && i + 1 < n_rsv; i += 2) {
+		if (!of_property_read_u32_index(dev->of_node,
+						"gpio-reserved-ranges", i,
+						&rsv_start) &&
+		    !of_property_read_u32_index(dev->of_node,
+						"gpio-reserved-ranges", i + 1,
+						&rsv_count)) {
+			u32 j;
+
+			for (j = rsv_start;
+			     j < npins && j - rsv_start < rsv_count; j++)
+				pads[j].is_reserved = true;
+		}
+	}
+
 	for (i = 0; i < npins; i++, pindesc++) {
 		pad = &pads[i];
 		pindesc->drv_data = pad;
@@ -1157,6 +1185,8 @@ static int pmic_gpio_probe(struct platform_device *pdev)
 		pindesc->name = pmic_gpio_groups[i];
 
 		pad->base = reg + i * PMIC_GPIO_ADDRESS_RANGE;
+		if (pad->is_reserved)
+			continue;
 
 		ret = pmic_gpio_populate(state, pad);
 		if (ret < 0)
