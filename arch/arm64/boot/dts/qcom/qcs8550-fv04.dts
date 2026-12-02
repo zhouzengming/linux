@@ -979,6 +979,13 @@
 };
 
 &pm8550_gpios {
+	/*
+	 * PM8550 GPIO5 (SPMI SID 1, PID 0x8c) is owned by non-HLOS firmware and
+	 * lacks APPS SPMI arbiter read/write access in public 20250725 XBLConfig
+	 * (/sw/pmic/arb/access); reserve 0-based pin 4 to avoid an XPU abort.
+	 */
+	gpio-reserved-ranges = <4 1>;
+
 	sdc2_card_det_n: sdc2-card-det-state {
 		pins = "gpio12";
 		function = "normal";
