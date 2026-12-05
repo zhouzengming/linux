@@ -56,8 +56,10 @@ struct pwm_fan_ctx {
 	unsigned int pwm_value;
 	unsigned int pwm_fan_state;
 	unsigned int pwm_fan_max_state;
+	unsigned int thermal_target_state;
 	unsigned int *pwm_fan_cooling_levels;
 	struct thermal_cooling_device *cdev;
+	bool user_control;
 
 	struct hwmon_chip_info info;
 	struct hwmon_channel_info fan_channel;
@@ -455,8 +457,53 @@ static ssize_t pwm1_period_store(struct device *dev,
 
 static DEVICE_ATTR_RW(pwm1_period);
 
+static ssize_t pwm1_user_control_show(struct device *dev,
+				      struct device_attribute *attr, char *buf)
+{
+	struct pwm_fan_ctx *ctx = dev_get_drvdata(dev);
+	bool uc;
+
+	mutex_lock(&ctx->lock);
+	uc = ctx->user_control;
+	mutex_unlock(&ctx->lock);
+
+	return sysfs_emit(buf, "%u\n", uc ? 1 : 0);
+}
+
+static ssize_t pwm1_user_control_store(struct device *dev,
+				       struct device_attribute *attr,
+				       const char *buf, size_t count)
+{
+	struct pwm_fan_ctx *ctx = dev_get_drvdata(dev);
+	bool uc;
+	int ret = 0;
+
+	ret = kstrtobool(buf, &uc);
+	if (ret)
+		return ret;
+
+	mutex_lock(&ctx->lock);
+	if (ctx->user_control != uc) {
+		ctx->user_control = uc;
+		if (!uc && ctx->enable_mode != pwm_off_reg_off &&
+		    ctx->pwm_fan_cooling_levels &&
+		    ctx->thermal_target_state <= ctx->pwm_fan_max_state) {
+			ret = __set_pwm(ctx,
+					ctx->pwm_fan_cooling_levels[ctx->thermal_target_state]);
+			if (!ret)
+				ctx->pwm_fan_state = ctx->thermal_target_state;
+		}
+	}
+	mutex_unlock(&ctx->lock);
+
+	return ret ? ret : count;
+}
+
+static DEVICE_ATTR_RW(pwm1_user_control);
+
 static struct attribute *pwm_fan_attrs[] = {
 	&dev_attr_pwm1_period.attr,
+	&dev_attr_pwm1_user_control.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(pwm_fan);
@@ -514,22 +561,25 @@ static int
 pwm_fan_set_cur_state(struct thermal_cooling_device *cdev, unsigned long state)
 {
 	struct pwm_fan_ctx *ctx = cdev->devdata;
-	int ret;
+	int ret = 0;
 
 	if (!ctx || (state > ctx->pwm_fan_max_state))
 		return -EINVAL;
 
-	if (state == ctx->pwm_fan_state)
-		return 0;
+	mutex_lock(&ctx->lock);
+	ctx->thermal_target_state = state;
+	if (ctx->user_control || state == ctx->pwm_fan_state)
+		goto out;
 
-	ret = set_pwm(ctx, ctx->pwm_fan_cooling_levels[state]);
+	ret = __set_pwm(ctx, ctx->pwm_fan_cooling_levels[state]);
 	if (ret) {
 		dev_err(&cdev->device, "Cannot set pwm!\n");
-		return ret;
+		goto out;
 	}
 
 	ctx->pwm_fan_state = state;
-
+out:
+	mutex_unlock(&ctx->lock);
 	return ret;
 }
 
@@ -792,6 +842,7 @@ static int pwm_fan_probe(struct platform_device *pdev)
 	}
 
 	ctx->pwm_fan_state = ctx->pwm_fan_max_state;
+	ctx->thermal_target_state = ctx->pwm_fan_max_state;
 	if (IS_ENABLED(CONFIG_THERMAL)) {
 		cdev = devm_thermal_of_child_cooling_device_register(dev, dev->of_node,
 								     "pwm-fan", ctx,

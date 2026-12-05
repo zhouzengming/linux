@@ -56,9 +56,10 @@
 
 	fv01_fan: faiot-fan {
 		compatible = "faiot,fv01-fan";
-		pwms = <&pm8350c_pwm 3 1000000>;
+		pwms = <&pm8350c_pwm 3 40000>;
 		power-gpios = <&tlmm 82 GPIO_ACTIVE_HIGH>;
 		#cooling-cells = <2>;
+		cooling-levels = <0 90 128 192 255>;
 		pinctrl-names = "default";
 		pinctrl-0 = <&fv01_fan_pwm>;
 	};
@@ -299,26 +300,26 @@
 
 			trips {
 				fv01_fan_cold: fan-cold {
-					temperature = <30000>;
-					hysteresis = <1000>;
+					temperature = <35000>;
+					hysteresis = <5000>;
 					type = "active";
 				};
 
 				fv01_fan_warm: fan-warm {
-					temperature = <35000>;
-					hysteresis = <1000>;
+					temperature = <50000>;
+					hysteresis = <2000>;
 					type = "active";
 				};
 
 				fv01_fan_hot: fan-hot {
-					temperature = <45000>;
-					hysteresis = <1000>;
+					temperature = <70000>;
+					hysteresis = <2000>;
 					type = "active";
 				};
 
 				fv01_fan_max: fan-max {
-					temperature = <55000>;
-					hysteresis = <1000>;
+					temperature = <80000>;
+					hysteresis = <2000>;
 					type = "active";
 				};
 			};
@@ -326,22 +327,22 @@
 			cooling-maps {
 				fan-map0 {
 					trip = <&fv01_fan_cold>;
-					cooling-device = <&fv01_fan 0 0>;
+					cooling-device = <&fv01_fan 1 1>;
 				};
 
 				fan-map1 {
 					trip = <&fv01_fan_warm>;
-					cooling-device = <&fv01_fan 1 1>;
+					cooling-device = <&fv01_fan 2 2>;
 				};
 
 				fan-map2 {
 					trip = <&fv01_fan_hot>;
-					cooling-device = <&fv01_fan 2 2>;
+					cooling-device = <&fv01_fan 3 3>;
 				};
 
 				fan-map3 {
 					trip = <&fv01_fan_max>;
-					cooling-device = <&fv01_fan 3 3>;
+					cooling-device = <&fv01_fan 4 4>;
 				};
 			};
 		};
