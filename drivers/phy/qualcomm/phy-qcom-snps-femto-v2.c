@@ -9,6 +9,7 @@
 #include <linux/io.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
@@ -16,6 +17,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/reset.h>
 #include <linux/slab.h>
+#include <linux/workqueue.h>
 
 #define USB2_PHY_USB_PHY_UTMI_CTRL0		(0x3c)
 #define SLEEPM					BIT(0)
@@ -105,6 +107,8 @@ struct phy_override_seq {
 };
 
 #define NUM_HSPHY_TUNING_PARAMS	(9)
+#define HSPHY_BC12_GUARD_POLL_MS	150
+#define HSPHY_BC12_GUARD_POLL_COUNT	25
 
 /**
  * struct qcom_snps_hsphy - snps hs phy attributes
@@ -121,6 +125,9 @@ struct phy_override_seq {
  * @phy_initialized: if PHY has been initialized correctly
  * @mode: contains the current mode the PHY is in
  * @update_seq_cfg: tuning parameters for phy init
+ * @lock: serializes PHY lifecycle and BC1.2 UTMI override recovery
+ * @override_work: post-attach delayed check for ADSP charger_pd BC1.2 overrides
+ * @override_polls_left: remaining post-attach BC1.2 check iterations
  */
 struct qcom_snps_hsphy {
 	struct device *dev;
@@ -136,6 +143,10 @@ struct qcom_snps_hsphy {
 	bool phy_initialized;
 	enum phy_mode mode;
 	struct phy_override_seq update_seq_cfg[NUM_HSPHY_TUNING_PARAMS];
+
+	struct mutex lock;
+	struct delayed_work override_work;
+	unsigned int override_polls_left;
 };
 
 static int qcom_snps_hsphy_clk_init(struct qcom_snps_hsphy *hsphy)
@@ -180,11 +191,84 @@ static inline void qcom_snps_hsphy_write_mask(void __iomem *base, u32 offset,
 	readl_relaxed(base + offset);
 }
 
+static bool qcom_snps_hsphy_release_utmi_override_locked(struct qcom_snps_hsphy *hsphy)
+{
+	u32 cfg0, ctrl0, ctrl2;
+
+	if (!hsphy->phy_initialized)
+		return false;
+
+	cfg0 = readl_relaxed(hsphy->base + USB2_PHY_USB_PHY_CFG0) & 0xff;
+	ctrl0 = readl_relaxed(hsphy->base + USB2_PHY_USB_PHY_UTMI_CTRL0) & 0xff;
+	ctrl2 = readl_relaxed(hsphy->base + USB2_PHY_USB_PHY_HS_PHY_CTRL2) & 0xff;
+
+	if (!(cfg0 & (UTMI_PHY_DATAPATH_CTRL_OVERRIDE_EN |
+		      UTMI_PHY_CMN_CTRL_OVERRIDE_EN)) &&
+	    !(ctrl0 & (OPMODE_MASK | TERMSEL)) &&
+	    (ctrl0 & SLEEPM) &&
+	    !(ctrl2 & USB2_SUSPEND_N_SEL))
+		return false;
+
+	/*
+	 * On Qualcomm platforms where ADSP charger_pd runs BC1.2/APSD charger
+	 * detection on the primary USB2 PHY (e.g. SC7280/QCS6490 with on-chip
+	 * EUD disabled), firmware can leave UTMI_PHY_DATAPATH_CTRL_OVERRIDE_EN,
+	 * OPMODE_NONDRIVING, and USB2_SUSPEND_N_SEL latched after ADSP boot or
+	 * Type-C VBUS attach, preventing DWC3 from asserting D+ pull-up.
+	 */
+	qcom_snps_hsphy_write_mask(hsphy->base, USB2_PHY_USB_PHY_UTMI_CTRL0,
+				   OPMODE_MASK | TERMSEL | SLEEPM, SLEEPM);
+	qcom_snps_hsphy_write_mask(hsphy->base, USB2_PHY_USB_PHY_HS_PHY_CTRL2,
+				   USB2_SUSPEND_N_SEL | USB2_SUSPEND_N,
+				   USB2_SUSPEND_N);
+	qcom_snps_hsphy_write_mask(hsphy->base, USB2_PHY_USB_PHY_CFG0,
+				   UTMI_PHY_DATAPATH_CTRL_OVERRIDE_EN |
+				   UTMI_PHY_CMN_CTRL_OVERRIDE_EN, 0);
+
+	dev_info_ratelimited(hsphy->dev,
+			     "released external BC1.2 UTMI override (cfg0=0x%02x ctrl0=0x%02x ctrl2=0x%02x)\n",
+			     cfg0, ctrl0, ctrl2);
+	return true;
+}
+
+static void qcom_snps_hsphy_arm_bc12_guard_locked(struct qcom_snps_hsphy *hsphy)
+{
+	if (!hsphy->phy_initialized)
+		return;
+
+	qcom_snps_hsphy_release_utmi_override_locked(hsphy);
+	hsphy->override_polls_left = HSPHY_BC12_GUARD_POLL_COUNT;
+	mod_delayed_work(system_dfl_wq, &hsphy->override_work,
+			 msecs_to_jiffies(HSPHY_BC12_GUARD_POLL_MS));
+}
+
+static void qcom_snps_hsphy_override_work(struct work_struct *work)
+{
+	struct qcom_snps_hsphy *hsphy = container_of(work,
+						     struct qcom_snps_hsphy,
+						     override_work.work);
+
+	mutex_lock(&hsphy->lock);
+	if (!hsphy->phy_initialized || !hsphy->override_polls_left) {
+		hsphy->override_polls_left = 0;
+		mutex_unlock(&hsphy->lock);
+		return;
+	}
+
+	qcom_snps_hsphy_release_utmi_override_locked(hsphy);
+	hsphy->override_polls_left--;
+	if (hsphy->override_polls_left)
+		mod_delayed_work(system_dfl_wq, &hsphy->override_work,
+				 msecs_to_jiffies(HSPHY_BC12_GUARD_POLL_MS));
+	mutex_unlock(&hsphy->lock);
+}
+
 static int qcom_snps_hsphy_suspend(struct qcom_snps_hsphy *hsphy)
 {
 	dev_dbg(&hsphy->phy->dev, "Suspend QCOM SNPS PHY\n");
 
-	if (hsphy->mode == PHY_MODE_USB_HOST) {
+	mutex_lock(&hsphy->lock);
+	if (hsphy->phy_initialized && hsphy->mode == PHY_MODE_USB_HOST) {
 		/* Enable auto-resume to meet remote wakeup timing */
 		qcom_snps_hsphy_write_mask(hsphy->base,
 					   USB2_PHY_USB_PHY_HS_PHY_CTRL2,
@@ -195,6 +279,7 @@ static int qcom_snps_hsphy_suspend(struct qcom_snps_hsphy *hsphy)
 					   USB2_PHY_USB_PHY_HS_PHY_CTRL2,
 					   0, USB2_AUTO_RESUME);
 	}
+	mutex_unlock(&hsphy->lock);
 
 	return 0;
 }
@@ -202,6 +287,13 @@ static int qcom_snps_hsphy_suspend(struct qcom_snps_hsphy *hsphy)
 static int qcom_snps_hsphy_resume(struct qcom_snps_hsphy *hsphy)
 {
 	dev_dbg(&hsphy->phy->dev, "Resume QCOM SNPS PHY, mode\n");
+
+	mutex_lock(&hsphy->lock);
+	if (hsphy->phy_initialized &&
+	    (hsphy->mode == PHY_MODE_USB_DEVICE ||
+	     hsphy->mode == PHY_MODE_USB_HOST))
+		qcom_snps_hsphy_arm_bc12_guard_locked(hsphy);
+	mutex_unlock(&hsphy->lock);
 
 	return 0;
 }
@@ -231,7 +323,13 @@ static int qcom_snps_hsphy_set_mode(struct phy *phy, enum phy_mode mode,
 {
 	struct qcom_snps_hsphy *hsphy = phy_get_drvdata(phy);
 
+	mutex_lock(&hsphy->lock);
 	hsphy->mode = mode;
+	if (hsphy->phy_initialized &&
+	    (mode == PHY_MODE_USB_DEVICE || mode == PHY_MODE_USB_HOST))
+		qcom_snps_hsphy_arm_bc12_guard_locked(hsphy);
+	mutex_unlock(&hsphy->lock);
+
 	return 0;
 }
 
@@ -414,6 +512,8 @@ static int qcom_snps_hsphy_init(struct phy *phy)
 		goto disable_clks;
 	}
 
+	mutex_lock(&hsphy->lock);
+
 	qcom_snps_hsphy_write_mask(hsphy->base, USB2_PHY_USB_PHY_CFG0,
 					UTMI_PHY_CMN_CTRL_OVERRIDE_EN,
 					UTMI_PHY_CMN_CTRL_OVERRIDE_EN);
@@ -450,7 +550,7 @@ static int qcom_snps_hsphy_init(struct phy *phy)
 					USB2_SUSPEND_N_SEL | USB2_SUSPEND_N);
 
 	qcom_snps_hsphy_write_mask(hsphy->base, USB2_PHY_USB_PHY_UTMI_CTRL0,
-					SLEEPM, SLEEPM);
+					OPMODE_MASK | TERMSEL | SLEEPM, SLEEPM);
 
 	qcom_snps_hsphy_write_mask(hsphy->base, USB2_PHY_USB_PHY_HS_PHY_CTRL_COMMON0,
 				   SIDDQ, 0);
@@ -462,9 +562,11 @@ static int qcom_snps_hsphy_init(struct phy *phy)
 					USB2_SUSPEND_N_SEL, 0);
 
 	qcom_snps_hsphy_write_mask(hsphy->base, USB2_PHY_USB_PHY_CFG0,
+					UTMI_PHY_DATAPATH_CTRL_OVERRIDE_EN |
 					UTMI_PHY_CMN_CTRL_OVERRIDE_EN, 0);
 
 	hsphy->phy_initialized = true;
+	mutex_unlock(&hsphy->lock);
 
 	return 0;
 
@@ -480,10 +582,16 @@ static int qcom_snps_hsphy_exit(struct phy *phy)
 {
 	struct qcom_snps_hsphy *hsphy = phy_get_drvdata(phy);
 
+	mutex_lock(&hsphy->lock);
+	hsphy->override_polls_left = 0;
+	hsphy->phy_initialized = false;
+	mutex_unlock(&hsphy->lock);
+
+	cancel_delayed_work_sync(&hsphy->override_work);
+
 	reset_control_assert(hsphy->phy_reset);
 	clk_bulk_disable_unprepare(hsphy->num_clks, hsphy->clks);
 	regulator_bulk_disable(ARRAY_SIZE(hsphy->vregs), hsphy->vregs);
-	hsphy->phy_initialized = false;
 
 	return 0;
 }
@@ -510,6 +618,8 @@ MODULE_DEVICE_TABLE(of, qcom_snps_hsphy_of_match_table);
 static const struct dev_pm_ops qcom_snps_hsphy_pm_ops = {
 	SET_RUNTIME_PM_OPS(qcom_snps_hsphy_runtime_suspend,
 			   qcom_snps_hsphy_runtime_resume, NULL)
+	SET_SYSTEM_SLEEP_PM_OPS(qcom_snps_hsphy_runtime_suspend,
+				qcom_snps_hsphy_runtime_resume)
 };
 
 static void qcom_snps_hsphy_override_param_update_val(
@@ -561,6 +671,16 @@ static void qcom_snps_hsphy_read_override_param_seq(struct device *dev)
 	}
 }
 
+static void qcom_snps_hsphy_cancel_work(void *data)
+{
+	struct qcom_snps_hsphy *hsphy = data;
+
+	mutex_lock(&hsphy->lock);
+	hsphy->override_polls_left = 0;
+	mutex_unlock(&hsphy->lock);
+	cancel_delayed_work_sync(&hsphy->override_work);
+}
+
 static int qcom_snps_hsphy_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -575,6 +695,12 @@ static int qcom_snps_hsphy_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	hsphy->dev = dev;
+	mutex_init(&hsphy->lock);
+	INIT_DELAYED_WORK(&hsphy->override_work, qcom_snps_hsphy_override_work);
+
+	ret = devm_add_action_or_reset(dev, qcom_snps_hsphy_cancel_work, hsphy);
+	if (ret)
+		return ret;
 
 	hsphy->base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(hsphy->base))

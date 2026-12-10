@@ -393,8 +393,12 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
 	if (device_property_read_bool(qcom->dev, "qcom,select-utmi-as-pipe-clk"))
 		dwc3_qcom_select_utmi_clk(qcom);
 
-	if (qcom->current_role == USB_ROLE_DEVICE)
+	if (qcom->current_role == USB_ROLE_DEVICE) {
+		if (qcom->dwc.usb2_generic_phy[0])
+			phy_set_mode(qcom->dwc.usb2_generic_phy[0],
+				     PHY_MODE_USB_DEVICE);
 		dwc3_qcom_vbus_override_enable(qcom, true);
+	}
 
 	/* Clear existing events from PHY related to L2 in/out */
 	for (i = 0; i < qcom->num_ports; i++) {
@@ -570,18 +574,22 @@ static void dwc3_qcom_set_role_notifier(struct dwc3 *dwc, enum usb_role next_rol
 {
 	struct dwc3_qcom *qcom = to_dwc3_qcom(dwc);
 
-	if (qcom->current_role == next_role)
-		return;
-
 	if (pm_runtime_resume_and_get(qcom->dev)) {
 		dev_dbg(qcom->dev, "Failed to resume device\n");
 		return;
 	}
 
-	if (qcom->current_role == USB_ROLE_DEVICE)
-		dwc3_qcom_vbus_override_enable(qcom, false);
-	else if (qcom->current_role != USB_ROLE_DEVICE)
+	if (next_role == USB_ROLE_DEVICE) {
+		if (dwc->usb2_generic_phy[0])
+			phy_set_mode(dwc->usb2_generic_phy[0],
+				     PHY_MODE_USB_DEVICE);
 		dwc3_qcom_vbus_override_enable(qcom, true);
+	} else {
+		if (next_role == USB_ROLE_HOST && dwc->usb2_generic_phy[0])
+			phy_set_mode(dwc->usb2_generic_phy[0],
+				     PHY_MODE_USB_HOST);
+		dwc3_qcom_vbus_override_enable(qcom, false);
+	}
 
 	pm_runtime_mark_last_busy(qcom->dev);
 	pm_runtime_put_sync(qcom->dev);
@@ -601,11 +609,14 @@ static void dwc3_qcom_run_stop_notifier(struct dwc3 *dwc, bool is_on)
 	 * When autosuspend is enabled and controller goes to suspend
 	 * after removing UDC from userspace, the next UDC write needs
 	 * setting of QSCRATCH VBUS_VALID to "1" to generate a connect
-	 * done event.
+	 * done event. Also refresh USB2 PHY device mode to release any
+	 * external BC1.2/APSD UTMI override left by ADSP charger_pd.
 	 */
 	if (!is_on)
 		return;
 
+	if (dwc->usb2_generic_phy[0])
+		phy_set_mode(dwc->usb2_generic_phy[0], PHY_MODE_USB_DEVICE);
 	dwc3_qcom_vbus_override_enable(qcom, true);
 	pm_runtime_mark_last_busy(qcom->dev);
 }
@@ -700,10 +711,12 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 		dwc3_qcom_vbus_override_enable(qcom, true);
 	} else {
 		if ((device_property_read_bool(dev, "usb-role-switch")) &&
-		    (usb_get_role_switch_default_mode(dev) == USB_DR_MODE_HOST))
+		    (usb_get_role_switch_default_mode(dev) == USB_DR_MODE_HOST)) {
 			qcom->current_role = USB_ROLE_HOST;
-		else
+		} else {
 			qcom->current_role = USB_ROLE_DEVICE;
+			dwc3_qcom_vbus_override_enable(qcom, true);
+		}
 	}
 
 	qcom->dwc.glue_ops = &dwc3_qcom_glue_ops;
