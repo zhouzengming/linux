@@ -59,7 +59,7 @@
 		pwms = <&pm8350c_pwm 3 40000>;
 		power-gpios = <&tlmm 82 GPIO_ACTIVE_HIGH>;
 		#cooling-cells = <2>;
-		cooling-levels = <0 90 128 192 255>;
+		cooling-levels = <0 77 128 192 255>;
 		pinctrl-names = "default";
 		pinctrl-0 = <&fv01_fan_pwm>;
 	};
@@ -599,9 +599,10 @@
 		compatible = "faiot,fv01-lt6911c", "lontium,lt6911uxc";
 		reg = <0x2b>;
 		vdd3v3-supply = <&pcie1_3v3>;
+		vdd-supply = <&vreg_l9c_2p96>;
 		enable-gpios = <&tlmm 130 GPIO_ACTIVE_HIGH>;
 		reset-gpios = <&tlmm 80 GPIO_ACTIVE_HIGH>;
-		det-gpios = <&tlmm 12 GPIO_ACTIVE_HIGH>;
+		det-gpios = <&tlmm 12 GPIO_ACTIVE_LOW>;
 		irq-gpios = <&tlmm 6 GPIO_ACTIVE_HIGH>;
 		pinctrl-names = "default";
 		pinctrl-0 = <&lt6911c_default>;
@@ -611,7 +612,7 @@
 				bus-type = <4>;
 				data-lanes = <1 2 3 4>;
 				link-frequencies = /bits/ 64 <297000000 148500000 594000000>;
-				remote-endpoint = <&csiphy0_ep>;
+				remote-endpoint = <&csiphy3_ep>;
 			};
 		};
 	};
@@ -705,11 +706,12 @@
 	status = "okay";
 
 	ports {
-		port@0 {
-			reg = <0>;
+		port@3 {
+			reg = <3>;
 
-			csiphy0_ep: endpoint {
+			csiphy3_ep: endpoint {
 				bus-type = <4>;
+				clock-lanes = <7>;
 				data-lanes = <0 1 2 3>;
 				remote-endpoint = <&lt6911c_ep>;
 			};
