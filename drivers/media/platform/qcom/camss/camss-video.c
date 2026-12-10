@@ -282,8 +282,28 @@ static int video_start_streaming(struct vb2_queue *q, unsigned int count)
 		subdev = media_entity_to_v4l2_subdev(entity);
 
 		ret = v4l2_subdev_call(subdev, video, s_stream, 1);
-		if (ret < 0 && ret != -ENOIOCTLCMD)
+		if (ret < 0 && ret != -ENOIOCTLCMD) {
+			struct media_entity *failed = entity;
+
+			entity = &vdev->entity;
+			while (1) {
+				pad = &entity->pads[0];
+				if (!(pad->flags & MEDIA_PAD_FL_SINK))
+					break;
+
+				pad = media_pad_remote_pad_first(pad);
+				if (!pad || !is_media_entity_v4l2_subdev(pad->entity))
+					break;
+
+				entity = pad->entity;
+				if (entity == failed)
+					break;
+
+				subdev = media_entity_to_v4l2_subdev(entity);
+				v4l2_subdev_call(subdev, video, s_stream, 0);
+			}
 			goto error;
+		}
 	}
 
 	return 0;
@@ -358,8 +378,14 @@ static const struct vb2_ops msm_video_vb2_q_ops = {
 static int video_querycap(struct file *file, void *fh,
 			  struct v4l2_capability *cap)
 {
+	struct camss_video *video = video_drvdata(file);
+	const char *name = video->vdev.name;
+
+	if (!strncmp(name, "msm_", 4))
+		name += 4;
+
 	strscpy(cap->driver, "qcom-camss", sizeof(cap->driver));
-	strscpy(cap->card, "Qualcomm Camera Subsystem", sizeof(cap->card));
+	snprintf(cap->card, sizeof(cap->card), "Qualcomm CAMSS (%s)", name);
 
 	return 0;
 }

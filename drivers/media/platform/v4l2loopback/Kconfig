@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+config VIDEO_V4L2_LOOPBACK
+	tristate "V4L2 loopback virtual video device"
+	depends on VIDEO_DEV
+	help
+	  Creates virtual V4L2 video capture/output loopback devices
+	  (e.g. exposing MIPI/CAMSS HDMI-IN streams or OBS virtual cameras
+	  as standard single-plane V4L2 capture devices).
