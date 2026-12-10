@@ -908,18 +908,18 @@ static int lt9611_read_edid(struct lt9611 *lt9611)
 				break;
 		}
 
-		if (temp & KEY_DDC_ACCS_DONE) {
+		if (temp & DDC_NO_ACK) { /* DDC No Ack or Arbitration lost */
+			dev_err(lt9611->dev, "read edid failed: no ack\n");
+			ret = -EIO;
+			goto end;
+
+		} else if (temp & KEY_DDC_ACCS_DONE) {
 			for (j = 0; j < EDID_LEN; j++) {
 				ret = lt9611_reg_read_retry(lt9611, 0x8583, &temp);
 				if (ret)
 					goto end;
 				edid_tmp[i * EDID_LEN + j] = temp;
 			}
-
-		} else if (temp & DDC_NO_ACK) { /* DDC No Ack or Arbitration lost */
-			dev_err(lt9611->dev, "read edid failed: no ack\n");
-			ret = -EIO;
-			goto end;
 
 		} else {
 			dev_err(lt9611->dev, "read edid failed: access not done\n");
@@ -1442,7 +1442,11 @@ static int lt9611_gpio_init(struct lt9611 *lt9611)
 {
 	struct device *dev = lt9611->dev;
 
-	lt9611->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
+	/*
+	 * Keep RESET_N asserted low while VDD/VCC regulators are disabled so
+	 * GPIO137 cannot back-power LT9611 ESD diodes and latch I2C SDA/SCL.
+	 */
+	lt9611->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
 	if (IS_ERR(lt9611->reset_gpio)) {
 		dev_err(dev, "failed to acquire reset gpio\n");
 		return PTR_ERR(lt9611->reset_gpio);
@@ -1463,8 +1467,13 @@ static int lt9611_read_device_rev(struct lt9611 *lt9611)
 	unsigned int rev;
 	int ret;
 
-	regmap_write(lt9611->regmap, 0x80ee, 0x01);
-	ret = regmap_read(lt9611->regmap, 0x8002, &rev);
+	ret = lt9611_reg_write_retry(lt9611, 0x80ee, 0x01);
+	if (ret) {
+		dev_err(lt9611->dev, "failed to enable I2C access: %d\n", ret);
+		return ret;
+	}
+
+	ret = lt9611_reg_read_retry(lt9611, 0x8002, &rev);
 	if (ret)
 		dev_err(lt9611->dev, "failed to read revision: %d\n", ret);
 	else
@@ -1509,6 +1518,17 @@ static int lt9611_probe(struct i2c_client *client)
 	if (ret) {
 		dev_err(dev, "failed to parse device tree\n");
 		return ret;
+	}
+
+	/*
+	 * Verify MIPI DSI host registration before enabling regulators or
+	 * toggling reset so early -EPROBE_DEFER cycles do not repeatedly
+	 * power-cycle LT9611 on the shared I2C bus.
+	 */
+	if ((lt9611->dsi0_node && !of_find_mipi_dsi_host_by_node(lt9611->dsi0_node)) ||
+	    (lt9611->dsi1_node && !of_find_mipi_dsi_host_by_node(lt9611->dsi1_node))) {
+		ret = dev_err_probe(dev, -EPROBE_DEFER, "failed to find dsi host\n");
+		goto err_of_put;
 	}
 
 	ret = lt9611_gpio_init(lt9611);
@@ -1601,6 +1621,9 @@ err_remove_bridge:
 	drm_bridge_remove(&lt9611->bridge);
 
 err_disable_regulators:
+	gpiod_set_value_cansleep(lt9611->reset_gpio, 0);
+	if (lt9611->enable_gpio)
+		gpiod_set_value_cansleep(lt9611->enable_gpio, 0);
 	regulator_bulk_disable(ARRAY_SIZE(lt9611->supplies), lt9611->supplies);
 
 err_of_put:
@@ -1619,6 +1642,9 @@ static void lt9611_remove(struct i2c_client *client)
 	cancel_delayed_work_sync(&lt9611->pcr_work);
 	drm_bridge_remove(&lt9611->bridge);
 
+	gpiod_set_value_cansleep(lt9611->reset_gpio, 0);
+	if (lt9611->enable_gpio)
+		gpiod_set_value_cansleep(lt9611->enable_gpio, 0);
 	regulator_bulk_disable(ARRAY_SIZE(lt9611->supplies), lt9611->supplies);
 
 	of_node_put(lt9611->dsi1_node);
