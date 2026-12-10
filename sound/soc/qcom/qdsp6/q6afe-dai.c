@@ -9,6 +9,7 @@
 #include <linux/device.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
+#include <sound/control.h>
 #include <sound/pcm.h>
 #include <sound/soc.h>
 #include <sound/pcm_params.h>
@@ -384,6 +385,29 @@ static void q6afe_dai_shutdown(struct snd_pcm_substream *substream,
 
 }
 
+static bool q6afe_dp_sink_connected(struct snd_soc_dai *dai)
+{
+	struct snd_card *snd_card;
+	struct snd_kcontrol *kctl;
+	struct snd_ctl_elem_id id = {
+		.iface = SNDRV_CTL_ELEM_IFACE_CARD,
+	};
+
+	if (!dai->component || !dai->component->card)
+		return true;
+
+	snd_card = dai->component->card->snd_card;
+	if (!snd_card)
+		return true;
+
+	strscpy(id.name, "DP0 Jack", sizeof(id.name));
+	kctl = snd_ctl_find_id(snd_card, &id);
+	if (!kctl)
+		return true;
+
+	return !!kctl->private_value;
+}
+
 static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
 		struct snd_soc_dai *dai)
 {
@@ -401,9 +425,21 @@ static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
 
 	switch (dai->id) {
 	case HDMI_RX:
+		q6afe_hdmi_port_prepare(dai_data->port[dai->id],
+					&dai_data->port_config[dai->id].hdmi);
+		break;
 	case DISPLAY_PORT_RX:
 		q6afe_hdmi_port_prepare(dai_data->port[dai->id],
 					&dai_data->port_config[dai->id].hdmi);
+		/*
+		 * Mirror msm_dp_audio_prepare(): when no DisplayPort sink is
+		 * connected, the DP link clock is off and ADSP times out
+		 * (-ETIMEDOUT, 3 s per probe) trying to start port 0x6020,
+		 * causing PipeWire ACP startup probing to drop the HiFi UCM
+		 * profile.
+		 */
+		if (!q6afe_dp_sink_connected(dai))
+			return 0;
 		break;
 	case SLIMBUS_0_RX ... SLIMBUS_6_TX:
 		q6afe_slim_port_prepare(dai_data->port[dai->id],
