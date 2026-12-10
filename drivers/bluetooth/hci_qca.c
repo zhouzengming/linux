@@ -60,8 +60,8 @@
 /* Controller debug log header */
 #define QCA_DEBUG_HANDLE	0x2EDC
 
-/* max retry count when init fails */
-#define MAX_INIT_RETRIES 3
+/* max retry count when init fails (survive concurrent ath11k MHI power-up) */
+#define MAX_INIT_RETRIES 10
 
 /* Controller dump header */
 #define QCA_SSR_DUMP_HANDLE		0x0108
@@ -2061,6 +2061,7 @@ out:
 
 		if (retries < MAX_INIT_RETRIES) {
 			bt_dev_warn(hdev, "Retry BT power ON:%d", retries);
+			msleep(300);
 			if (hu->serdev) {
 				serdev_device_close(hu->serdev);
 				ret = serdev_device_open(hu->serdev);
