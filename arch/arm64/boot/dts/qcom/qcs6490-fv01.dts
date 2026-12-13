@@ -680,14 +680,23 @@
 	};
 };
 
-/* Camera & HDMI-IN CSI-2 Subsystem */
+/*
+ * Camera & HDMI-IN CSI-2 Subsystem:
+ * - Port 2 (22-Pin RPi D-PHY): CSIPHY0 (&camss port@0) + CCI0 I2C0 (cci0_default: GPIO69/70),
+ *   Pin 17 CAM_GPIO on TLMM GPIO20, module onboard fixed-clock (no SoC MCLK routed).
+ * - Port 3 (22-Pin RPi D-PHY): CSIPHY2 (&camss port@2) + CCI1 I2C0 (cci2_default: GPIO73/74),
+ *   Pin 17 CAM_GPIO on TLMM GPIO139 + PM7250B GPIO10, module onboard fixed-clock.
+ * - Port 7 (30-Pin C-PHY): CSIPHY1 (&camss port@1, 3-trio C-PHY CS1_A0..C2) + CCI0 I2C1
+ *   (cci1_default: GPIO71/72), CAM_CC_MCLK1_CLK (GPIO65), CAM_RST (GPIO21), PM8008 LDOs.
+ * - HDMI-IN (LT6911C @ 1-002b): permanently occupies CSIPHY3 (&camss port@3, 4-lane D-PHY).
+ */
 &cci0 {
 	status = "okay";
 };
 
 &cci1 {
 	/*
-	 * FV01 RPi CSI2/CSI3 connectors share CCI1 I2C0 (cci2_default: GPIO73/74).
+	 * Port 3 (22-Pin RPi D-PHY) uses CCI1 I2C0 (cci2_default: GPIO73/74).
 	 * CCI1 I2C1 (cci3_default: GPIO75/76) is unused on this board; GPIO76 is
 	 * wired to Raspberry Pi 40-Pin Header Pin 7 (GPIO / GCC_GP1_CLK).
 	 */

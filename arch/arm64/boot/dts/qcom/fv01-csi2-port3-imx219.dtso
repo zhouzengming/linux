@@ -1,0 +1,84 @@
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/gpio/gpio.h>
+
+/*
+ * FV01 Internal Port 3 (22-Pin Raspberry Pi CSI D-PHY Connector) — Sony IMX219 (RPi Camera v2)
+ * Hardware topology verified against factory running.dts qcom,cam-sensor2 & A6490PF1 Manual Table 1/4:
+ * - MIPI CSI-2 D-PHY: CSIPHY2 (&camss port@2, up to 4 data lanes; IMX219 uses 2 lanes)
+ * - Control I2C: CCI1 I2C0 (&cci1_i2c0, TLMM GPIO 73/74) @ 0x10 (independent of Port 2 CCI0 I2C0)
+ * - Pin 17 CAM_GPIO (power/XCLR enable): TLMM GPIO 139 (active high) + PM7250B GPIO 10 auxiliary enable
+ * - Clock: Module onboard 24 MHz crystal oscillator (22-Pin connector does not route SoC MCLK)
+ * - Note: CSIPHY3 is permanently occupied by LT6911C HDMI-IN; Port 2 & Port 3 can operate simultaneously.
+ */
+
+&{/} {
+	cam_port3_clk: cam-port3-clk {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <24000000>;
+	};
+
+	cam_port3_3v3: regulator-cam-port3-3v3 {
+		compatible = "regulator-fixed";
+		regulator-name = "cam_port3_3v3";
+		vin-supply = <&vph_pwr>;
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&pm7250b_gpios 10 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+};
+
+&tlmm {
+	cam_port3_rst_default: cam-port3-rst-default-state {
+		pins = "gpio139";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+};
+
+&cci1_i2c0 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	camera@10 {
+		compatible = "sony,imx219";
+		reg = <0x10>;
+		clocks = <&cam_port3_clk>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_port3_rst_default>;
+		reset-gpios = <&tlmm 139 GPIO_ACTIVE_HIGH>;
+		VANA-supply = <&cam_port3_3v3>;
+		VDIG-supply = <&vreg_l18b_1p8>;
+		VDDL-supply = <&cam_port3_3v3>;
+
+		port {
+			imx219_port3_ep: endpoint {
+				data-lanes = <1 2>;
+				link-frequencies = /bits/ 64 <456000000>;
+				remote-endpoint = <&csiphy2_ep>;
+			};
+		};
+	};
+};
+
+&camss {
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@2 {
+			reg = <2>;
+
+			csiphy2_ep: endpoint {
+				bus-type = <4>;
+				clock-lanes = <7>;
+				data-lanes = <0 1>;
+				remote-endpoint = <&imx219_port3_ep>;
+			};
+		};
+	};
+};

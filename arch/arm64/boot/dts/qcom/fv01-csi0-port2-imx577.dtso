@@ -1,0 +1,82 @@
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/gpio/gpio.h>
+
+/*
+ * FV01 Internal Port 2 (22-Pin Raspberry Pi CSI D-PHY Connector) — Sony IMX577 / IMX412 (4-lane D-PHY)
+ * Hardware topology verified against factory running.dts qcom,cam-sensor0 & A6490PF1 Manual Table 1/4:
+ * - MIPI CSI-2 D-PHY: CSIPHY0 (&camss port@0, 4 data lanes)
+ * - Control I2C: CCI0 I2C0 (&cci0_i2c0, TLMM GPIO 69/70) @ 0x1a
+ * - Pin 17 CAM_GPIO (power/XCLR enable): TLMM GPIO 20 (GPIO_ACTIVE_LOW so imx412 driver drives Pin 17 high on power-up)
+ * - Clock: Module onboard 24 MHz crystal oscillator (22-Pin connector does not route SoC MCLK)
+ */
+
+&{/} {
+	cam_port2_clk: cam-port2-clk {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <24000000>;
+	};
+
+	cam_port2_3v3: regulator-cam-port2-3v3 {
+		compatible = "regulator-fixed";
+		regulator-name = "cam_port2_3v3";
+		vin-supply = <&vph_pwr>;
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		regulator-always-on;
+	};
+};
+
+&tlmm {
+	cam_port2_rst_default: cam-port2-rst-default-state {
+		pins = "gpio20";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+};
+
+&cci0_i2c0 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	camera@1a {
+		compatible = "sony,imx577";
+		reg = <0x1a>;
+		clocks = <&cam_port2_clk>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_port2_rst_default>;
+		reset-gpios = <&tlmm 20 GPIO_ACTIVE_LOW>;
+		avdd-supply = <&cam_port2_3v3>;
+		dovdd-supply = <&vreg_l18b_1p8>;
+		dvdd-supply = <&cam_port2_3v3>;
+
+		port {
+			imx577_port2_ep: endpoint {
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <600000000>;
+				remote-endpoint = <&csiphy0_ep>;
+			};
+		};
+	};
+};
+
+&camss {
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+
+			csiphy0_ep: endpoint {
+				bus-type = <4>;
+				clock-lanes = <7>;
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&imx577_port2_ep>;
+			};
+		};
+	};
+};
