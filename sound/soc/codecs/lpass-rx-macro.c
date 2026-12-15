@@ -2349,16 +2349,23 @@ static int rx_macro_config_classh(struct snd_soc_component *component,
 	if (interp_n == INTERP_HPHL ||
 		interp_n == INTERP_HPHR) {
 		/*
-		 * These K1 values depend on the Headphone Impedance
-		 * For now it is assumed to be 16 ohm
+		 * Use full-scale 1.0x K1 rail slope (0x0100 reset default) in
+		 * LOHIFI/HiFi power mode so >=32-ohm headphones and Line-Out
+		 * loads are not under-driven by the 16-ohm 0x00c0 assumption.
 		 */
-		snd_soc_component_write(component, CDC_RX_CLSH_K1_LSB, 0xc0);
-		snd_soc_component_write_field(component, CDC_RX_CLSH_K1_MSB,
-					      CDC_RX_CLSH_K1_MSB_COEFF_MASK, 0);
+		if (rx->hph_pwr_mode) {
+			snd_soc_component_write(component, CDC_RX_CLSH_K1_LSB, 0x00);
+			snd_soc_component_write_field(component, CDC_RX_CLSH_K1_MSB,
+						      CDC_RX_CLSH_K1_MSB_COEFF_MASK, 0x1);
+		} else {
+			snd_soc_component_write(component, CDC_RX_CLSH_K1_LSB, 0xc0);
+			snd_soc_component_write_field(component, CDC_RX_CLSH_K1_MSB,
+						      CDC_RX_CLSH_K1_MSB_COEFF_MASK, 0);
+		}
 	}
 	switch (interp_n) {
 	case INTERP_HPHL:
-		if (rx->is_ear_mode_on)
+		if (rx->is_ear_mode_on || rx->hph_pwr_mode)
 			snd_soc_component_update_bits(component,
 				CDC_RX_CLSH_HPH_V_PA,
 				CDC_RX_CLSH_HPH_V_PA_MIN_MASK, 0x39);
@@ -2374,7 +2381,7 @@ static int rx_macro_config_classh(struct snd_soc_component *component,
 				CDC_RX_RXn_CLSH_EN_MASK, 0x1);
 		break;
 	case INTERP_HPHR:
-		if (rx->is_ear_mode_on)
+		if (rx->is_ear_mode_on || rx->hph_pwr_mode)
 			snd_soc_component_update_bits(component,
 				CDC_RX_CLSH_HPH_V_PA,
 				CDC_RX_CLSH_HPH_V_PA_MIN_MASK, 0x39);

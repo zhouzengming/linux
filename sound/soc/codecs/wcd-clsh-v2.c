@@ -493,16 +493,23 @@ static void wcd_clsh_v3_state_aux(struct wcd_clsh_ctrl *ctrl, int req_state,
 	struct snd_soc_component *component = ctrl->comp;
 
 	if (is_enable) {
-		wcd_clsh_v3_set_buck_mode(component, mode);
-		wcd_clsh_v3_set_flyback_mode(component, mode);
-		wcd_clsh_v3_flyback_ctrl(component, ctrl, mode, true);
-		wcd_clsh_v3_set_flyback_current(component, mode);
-		wcd_clsh_v3_buck_ctrl(component, ctrl, mode, true);
+		if (!ctrl->buck_users && !ctrl->flyback_users) {
+			wcd_clsh_v3_set_buck_mode(component, mode);
+			wcd_clsh_v3_set_flyback_mode(component, mode);
+			wcd_clsh_v3_flyback_ctrl(component, ctrl, mode, true);
+			wcd_clsh_v3_set_flyback_current(component, mode);
+			wcd_clsh_v3_buck_ctrl(component, ctrl, mode, true);
+		} else {
+			wcd_clsh_v3_flyback_ctrl(component, ctrl, mode, true);
+			wcd_clsh_v3_buck_ctrl(component, ctrl, mode, true);
+		}
 	} else {
 		wcd_clsh_v3_buck_ctrl(component, ctrl, mode, false);
 		wcd_clsh_v3_flyback_ctrl(component, ctrl, mode, false);
-		wcd_clsh_v3_set_flyback_mode(component, CLS_H_NORMAL);
-		wcd_clsh_v3_set_buck_mode(component, CLS_H_NORMAL);
+		if (!ctrl->buck_users && !ctrl->flyback_users) {
+			wcd_clsh_v3_set_flyback_mode(component, CLS_H_NORMAL);
+			wcd_clsh_v3_set_buck_mode(component, CLS_H_NORMAL);
+		}
 	}
 }
 
@@ -545,23 +552,29 @@ static void wcd_clsh_v3_state_hph_r(struct wcd_clsh_ctrl *ctrl, int req_state,
 	}
 
 	if (is_enable) {
-		wcd_clsh_v3_set_buck_regulator_mode(component, mode);
-		wcd_clsh_v3_set_flyback_mode(component, mode);
-		wcd_clsh_v3_force_iq_ctl(component, mode, true);
-		wcd_clsh_v3_flyback_ctrl(component, ctrl, mode, true);
-		wcd_clsh_v3_set_flyback_current(component, mode);
-		wcd_clsh_v3_set_buck_mode(component, mode);
-		wcd_clsh_v3_buck_ctrl(component, ctrl, mode, true);
+		if (!ctrl->buck_users && !ctrl->flyback_users) {
+			wcd_clsh_v3_set_buck_regulator_mode(component, mode);
+			wcd_clsh_v3_set_flyback_mode(component, mode);
+			wcd_clsh_v3_force_iq_ctl(component, mode, true);
+			wcd_clsh_v3_flyback_ctrl(component, ctrl, mode, true);
+			wcd_clsh_v3_set_flyback_current(component, mode);
+			wcd_clsh_v3_set_buck_mode(component, mode);
+			wcd_clsh_v3_buck_ctrl(component, ctrl, mode, true);
+		} else {
+			wcd_clsh_v3_flyback_ctrl(component, ctrl, mode, true);
+			wcd_clsh_v3_buck_ctrl(component, ctrl, mode, true);
+		}
 		wcd_clsh_v3_set_hph_mode(component, mode);
 	} else {
-		wcd_clsh_v3_set_hph_mode(component, CLS_H_NORMAL);
-
 		/* buck and flyback set to default mode and disable */
 		wcd_clsh_v3_flyback_ctrl(component, ctrl, CLS_H_NORMAL, false);
 		wcd_clsh_v3_buck_ctrl(component, ctrl, CLS_H_NORMAL, false);
-		wcd_clsh_v3_force_iq_ctl(component, CLS_H_NORMAL, false);
-		wcd_clsh_v3_set_flyback_mode(component, CLS_H_NORMAL);
-		wcd_clsh_v3_set_buck_mode(component, CLS_H_NORMAL);
+		if (!ctrl->buck_users && !ctrl->flyback_users) {
+			wcd_clsh_v3_set_hph_mode(component, CLS_H_NORMAL);
+			wcd_clsh_v3_force_iq_ctl(component, CLS_H_NORMAL, false);
+			wcd_clsh_v3_set_flyback_mode(component, CLS_H_NORMAL);
+			wcd_clsh_v3_set_buck_mode(component, CLS_H_NORMAL);
+		}
 	}
 }
 
@@ -635,23 +648,29 @@ static void wcd_clsh_v3_state_hph_l(struct wcd_clsh_ctrl *ctrl, int req_state,
 	}
 
 	if (is_enable) {
-		wcd_clsh_v3_set_buck_regulator_mode(component, mode);
-		wcd_clsh_v3_set_flyback_mode(component, mode);
-		wcd_clsh_v3_force_iq_ctl(component, mode, true);
-		wcd_clsh_v3_flyback_ctrl(component, ctrl, mode, true);
-		wcd_clsh_v3_set_flyback_current(component, mode);
-		wcd_clsh_v3_set_buck_mode(component, mode);
-		wcd_clsh_v3_buck_ctrl(component, ctrl, mode, true);
+		if (!ctrl->buck_users && !ctrl->flyback_users) {
+			wcd_clsh_v3_set_buck_regulator_mode(component, mode);
+			wcd_clsh_v3_set_flyback_mode(component, mode);
+			wcd_clsh_v3_force_iq_ctl(component, mode, true);
+			wcd_clsh_v3_flyback_ctrl(component, ctrl, mode, true);
+			wcd_clsh_v3_set_flyback_current(component, mode);
+			wcd_clsh_v3_set_buck_mode(component, mode);
+			wcd_clsh_v3_buck_ctrl(component, ctrl, mode, true);
+		} else {
+			wcd_clsh_v3_flyback_ctrl(component, ctrl, mode, true);
+			wcd_clsh_v3_buck_ctrl(component, ctrl, mode, true);
+		}
 		wcd_clsh_v3_set_hph_mode(component, mode);
 	} else {
-		wcd_clsh_v3_set_hph_mode(component, CLS_H_NORMAL);
-
 		/* set buck and flyback to Default Mode */
 		wcd_clsh_v3_flyback_ctrl(component, ctrl, CLS_H_NORMAL, false);
 		wcd_clsh_v3_buck_ctrl(component, ctrl, CLS_H_NORMAL, false);
-		wcd_clsh_v3_force_iq_ctl(component, CLS_H_NORMAL, false);
-		wcd_clsh_v3_set_flyback_mode(component, CLS_H_NORMAL);
-		wcd_clsh_v3_set_buck_mode(component, CLS_H_NORMAL);
+		if (!ctrl->buck_users && !ctrl->flyback_users) {
+			wcd_clsh_v3_set_hph_mode(component, CLS_H_NORMAL);
+			wcd_clsh_v3_force_iq_ctl(component, CLS_H_NORMAL, false);
+			wcd_clsh_v3_set_flyback_mode(component, CLS_H_NORMAL);
+			wcd_clsh_v3_set_buck_mode(component, CLS_H_NORMAL);
+		}
 	}
 }
 
@@ -719,23 +738,29 @@ static void wcd_clsh_v3_state_ear(struct wcd_clsh_ctrl *ctrl, int req_state,
 	struct snd_soc_component *component = ctrl->comp;
 
 	if (is_enable) {
-		wcd_clsh_v3_set_buck_regulator_mode(component, mode);
-		wcd_clsh_v3_set_flyback_mode(component, mode);
-		wcd_clsh_v3_force_iq_ctl(component, mode, true);
-		wcd_clsh_v3_flyback_ctrl(component, ctrl, mode, true);
-		wcd_clsh_v3_set_flyback_current(component, mode);
-		wcd_clsh_v3_set_buck_mode(component, mode);
-		wcd_clsh_v3_buck_ctrl(component, ctrl, mode, true);
+		if (!ctrl->buck_users && !ctrl->flyback_users) {
+			wcd_clsh_v3_set_buck_regulator_mode(component, mode);
+			wcd_clsh_v3_set_flyback_mode(component, mode);
+			wcd_clsh_v3_force_iq_ctl(component, mode, true);
+			wcd_clsh_v3_flyback_ctrl(component, ctrl, mode, true);
+			wcd_clsh_v3_set_flyback_current(component, mode);
+			wcd_clsh_v3_set_buck_mode(component, mode);
+			wcd_clsh_v3_buck_ctrl(component, ctrl, mode, true);
+		} else {
+			wcd_clsh_v3_flyback_ctrl(component, ctrl, mode, true);
+			wcd_clsh_v3_buck_ctrl(component, ctrl, mode, true);
+		}
 		wcd_clsh_v3_set_hph_mode(component, mode);
 	} else {
-		wcd_clsh_v3_set_hph_mode(component, CLS_H_NORMAL);
-
 		/* set buck and flyback to Default Mode */
 		wcd_clsh_v3_flyback_ctrl(component, ctrl, CLS_H_NORMAL, false);
 		wcd_clsh_v3_buck_ctrl(component, ctrl, CLS_H_NORMAL, false);
-		wcd_clsh_v3_force_iq_ctl(component, CLS_H_NORMAL, false);
-		wcd_clsh_v3_set_flyback_mode(component, CLS_H_NORMAL);
-		wcd_clsh_v3_set_buck_mode(component, CLS_H_NORMAL);
+		if (!ctrl->buck_users && !ctrl->flyback_users) {
+			wcd_clsh_v3_set_hph_mode(component, CLS_H_NORMAL);
+			wcd_clsh_v3_force_iq_ctl(component, CLS_H_NORMAL, false);
+			wcd_clsh_v3_set_flyback_mode(component, CLS_H_NORMAL);
+			wcd_clsh_v3_set_buck_mode(component, CLS_H_NORMAL);
+		}
 	}
 }
 
