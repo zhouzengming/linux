@@ -885,6 +885,7 @@
 		vddrfa1p8-supply = <&wcn6855_ldo9>;
 		vddpcie0p9-supply = <&wcn6855_ldo6>;
 		vddpcie1p8-supply = <&wcn6855_ldo5>;
+		qcom,calibration-variant = "FAIOT_FV01";
 	};
 };
 

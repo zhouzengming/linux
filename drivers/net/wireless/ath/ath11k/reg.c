@@ -90,6 +90,9 @@ ath11k_reg_notifier(struct wiphy *wiphy, struct regulatory_request *request)
 		return;
 	}
 
+	ath11k_mac_11d_scan_stop(ar);
+	ar->regdom_set_by_user = true;
+
 	/* Set the country code to the firmware and will receive
 	 * the WMI_REG_CHAN_LIST_CC EVENT for updating the
 	 * reg info
@@ -110,9 +113,6 @@ ath11k_reg_notifier(struct wiphy *wiphy, struct regulatory_request *request)
 			ath11k_warn(ar->ab,
 				    "INIT Country code set to fw failed : %d\n", ret);
 	}
-
-	ath11k_mac_11d_scan_stop(ar);
-	ar->regdom_set_by_user = true;
 }
 
 int ath11k_reg_update_chan_list(struct ath11k *ar, bool wait)
@@ -931,18 +931,20 @@ int ath11k_reg_handle_chan_list(struct ath11k_base *ab,
 		return 0;
 	}
 
+	ar = ab->pdevs[pdev_idx].ar;
+	vdev_type = ath11k_reg_get_ar_vdev_type(ar);
+
 	/* Intersect new rules with default regd if a new country setting was
-	 * requested, i.e a default regd was already set during initialization
-	 * and the regd coming from this event has a valid country info.
+	 * requested (e.g. via 11d), unless dynamic user regulatory hints are
+	 * explicitly enabled and the country was set by the user.
 	 */
 	if (ab->default_regd[pdev_idx] &&
+	    !(IS_ENABLED(CONFIG_ATH_REG_DYNAMIC_USER_REG_HINTS) &&
+	      ar && ar->regdom_set_by_user) &&
 	    !ath11k_reg_is_world_alpha((char *)
 		ab->default_regd[pdev_idx]->alpha2) &&
 	    !ath11k_reg_is_world_alpha((char *)reg_info->alpha2))
 		intersect = true;
-
-	ar = ab->pdevs[pdev_idx].ar;
-	vdev_type = ath11k_reg_get_ar_vdev_type(ar);
 
 	ath11k_dbg(ab, ATH11K_DBG_WMI,
 		   "wmi handle chan list power type %d vdev type %d intersect %d\n",
