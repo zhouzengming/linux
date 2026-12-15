@@ -169,6 +169,7 @@ struct msm_dsi_host {
 	unsigned int dsc_slice_per_pkt;
 
 	/* connected device info */
+	struct mipi_dsi_device *dsi_dev;
 	unsigned int channel;
 	unsigned int lanes;
 	enum mipi_dsi_pixel_format format;
@@ -650,14 +651,33 @@ static unsigned long dsi_get_pclk_rate(const struct drm_display_mode *mode,
 	return pclk_rate;
 }
 
+static void dsi_host_sync_device_params(struct msm_dsi_host *msm_host)
+{
+	struct mipi_dsi_device *dsi = msm_host->dsi_dev;
+
+	if (!dsi)
+		return;
+
+	if (dsi->lanes >= 1 && dsi->lanes <= msm_host->num_data_lanes)
+		msm_host->lanes = dsi->lanes;
+	msm_host->channel = dsi->channel;
+	msm_host->format = dsi->format;
+	msm_host->mode_flags = dsi->mode_flags;
+}
+
 unsigned long dsi_byte_clk_get_rate(struct mipi_dsi_host *host, bool is_bonded_dsi,
 				    const struct drm_display_mode *mode)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
-	u8 lanes = msm_host->lanes;
-	u32 bpp = mipi_dsi_pixel_format_to_bpp(msm_host->format);
-	unsigned long pclk_rate = dsi_get_pclk_rate(mode, msm_host->dsc, is_bonded_dsi);
+	u8 lanes;
+	u32 bpp;
+	unsigned long pclk_rate;
 	unsigned long pclk_bpp;
+
+	dsi_host_sync_device_params(msm_host);
+	lanes = msm_host->lanes;
+	bpp = mipi_dsi_pixel_format_to_bpp(msm_host->format);
+	pclk_rate = dsi_get_pclk_rate(mode, msm_host->dsc, is_bonded_dsi);
 
 	if (lanes == 0) {
 		pr_err("%s: forcing mdss_dsi lanes to 1\n", __func__);
@@ -1718,6 +1738,7 @@ static int dsi_host_attach(struct mipi_dsi_host *host,
 	if (dsi->lanes > msm_host->num_data_lanes)
 		return -EINVAL;
 
+	msm_host->dsi_dev = dsi;
 	msm_host->channel = dsi->channel;
 	msm_host->lanes = dsi->lanes;
 	msm_host->format = dsi->format;
@@ -1763,6 +1784,9 @@ static int dsi_host_detach(struct mipi_dsi_host *host,
 					struct mipi_dsi_device *dsi)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+
+	if (msm_host->dsi_dev == dsi)
+		msm_host->dsi_dev = NULL;
 
 	dsi_dev_detach(msm_host->pdev);
 
@@ -2403,6 +2427,8 @@ void msm_dsi_host_get_phy_clk_req(struct mipi_dsi_host *host,
 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
 	int ret;
 
+	dsi_host_sync_device_params(msm_host);
+
 	ret = cfg_hnd->ops->calc_clk_rate(msm_host, is_bonded_dsi);
 	if (ret) {
 		pr_err("%s: unable to calc clk rate, %d\n", __func__, ret);
@@ -2499,6 +2525,7 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
 		goto unlock_ret;
 	}
 
+	dsi_host_sync_device_params(msm_host);
 	msm_host->byte_intf_clk_div_2 = phy_shared_timings->byte_intf_clk_div_2;
 
 	msm_dsi_sfpb_config(msm_host, true);
@@ -2627,7 +2654,10 @@ enum drm_mode_status msm_dsi_host_check_dsc(struct mipi_dsi_host *host,
 
 unsigned long msm_dsi_host_get_mode_flags(struct mipi_dsi_host *host)
 {
-	return to_msm_dsi_host(host)->mode_flags;
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+
+	dsi_host_sync_device_params(msm_host);
+	return msm_host->mode_flags;
 }
 
 void msm_dsi_host_snapshot(struct msm_disp_state *disp_state, struct mipi_dsi_host *host)

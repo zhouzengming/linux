@@ -8,13 +8,16 @@
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
+#include <linux/ktime.h>
 #include <linux/media-bus-format.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of_graph.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
+#include <linux/sysfs.h>
 #include <linux/workqueue.h>
 
 #include <sound/hdmi-codec.h>
@@ -24,6 +27,7 @@
 #include <drm/drm_edid.h>
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_of.h>
+#include <drm/drm_panel.h>
 #include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/display/drm_hdmi_helper.h>
@@ -47,6 +51,31 @@
 #define LT9611_INFOFRAME_SPD	0x10
 #define LT9611_INFOFRAME_HDMI	0x20
 
+/* TC358762-compatible PPI/DSI/DPI registers for 1-lane RPi 7" fallback DSI */
+#define TC358762_PPI_STARTPPI		0x0104
+#define TC358762_PPI_LPTXTIMECNT	0x0114
+#define TC358762_PPI_D0S_ATMR		0x0144
+#define TC358762_PPI_D1S_ATMR		0x0148
+#define TC358762_PPI_D0S_CLRSIPOCOUNT	0x0164
+#define TC358762_PPI_D1S_CLRSIPOCOUNT	0x0168
+#define TC358762_DSI_STARTDSI		0x0204
+#define TC358762_DSI_LANEENABLE		0x0210
+#define TC358762_LCDCTRL		0x0420
+#define TC358762_SPICMR			0x0450
+#define TC358762_SYSCTRL		0x0464
+
+enum lt9611_output_policy {
+	LT9611_OUTPUT_AUTO = 0,
+	LT9611_OUTPUT_HDMI,
+	LT9611_OUTPUT_DSI,
+};
+
+enum lt9611_active_sink {
+	LT9611_SINK_NONE = 0,
+	LT9611_SINK_HDMI,
+	LT9611_SINK_DSI_FALLBACK,
+};
+
 struct lt9611 {
 	struct device *dev;
 	struct drm_bridge bridge;
@@ -69,14 +98,37 @@ struct lt9611 {
 	bool video_on;
 
 	unsigned int pcr_m;
+	unsigned int max_tmds_khz;
 	struct mutex ocm_lock;
 	struct delayed_work pcr_work;
+	struct delayed_work hpd_switch_work;
 
 	struct regulator_bulk_data supplies[2];
 
 	struct i2c_client *client;
 
 	enum drm_connector_status status;
+	enum drm_connector_status hdmi_status;
+
+	/* Optional HDMI-priority local MIPI DSI fallback panel on shared DSI0 */
+	struct device_node *fallback_panel_np;
+	struct drm_panel *fallback_panel;
+	u32 fallback_dsi_lanes;
+	bool fallback_absent;
+	bool fallback_prepared;
+	bool fallback_enabled;
+	bool hpd_pulsing;
+	unsigned int hpd_switch_retries;
+	enum lt9611_output_policy output_policy;
+	enum lt9611_active_sink active_sink;
+	enum lt9611_active_sink exposed_sink;
+
+	/* Auto-expiring output mute gate for dark background GDM transitions */
+	ktime_t mute_until;
+	bool muted_while_active;
+	bool muted_is_hdmi;
+	struct drm_display_mode muted_mode;
+	struct delayed_work mute_work;
 
 	u8 edid_buf[EDID_SEG_SIZE];
 };
@@ -298,6 +350,272 @@ static int lt9611_mipi_input_analog(struct lt9611 *lt9611)
 	};
 
 	return lt9611_multi_write_retry(lt9611, reg_cfg, ARRAY_SIZE(reg_cfg));
+}
+
+static void lt9611_mipi_rx_highz(struct lt9611 *lt9611)
+{
+	/*
+	 * Release LT9611's MIPI D-PHY 100-ohm HS terminations and LP receivers
+	 * into high impedance when shared mdss_dsi0 drives the local 1-lane
+	 * DSI fallback panel, while keeping LT9611's 27 MHz crystal, I2C slave,
+	 * and HDMI HPD interrupt controller active for instant HDMI takeover.
+	 */
+	static const struct reg_sequence highz_cfg[] = {
+		{ 0x829e, 0xff }, /* mask video-check IRQ while DSI fallback owns bus */
+		{ 0x8102, 0x48 }, /* MIPI RX global power down */
+		{ 0x8106, 0x00 }, /* Port A HS RX bias current off */
+		{ 0x8107, 0x00 }, /* Port A 5-lane HS termination off (High-Z) */
+		{ 0x810b, 0x00 }, /* Port A LP RX off */
+		{ 0x8111, 0x00 }, /* Port B HS RX bias current off */
+		{ 0x8112, 0x00 }, /* Port B 5-lane HS termination off */
+		{ 0x8116, 0x00 }, /* Port B LP RX off */
+		{ 0x8123, 0x80 }, /* HDMI TX PLL power down */
+		{ 0x8130, 0x6a }, /* Disable HDMI TMDS output */
+	};
+
+	lt9611_multi_write_retry(lt9611, highz_cfg, ARRAY_SIZE(highz_cfg));
+}
+
+static const char *lt9611_sink_name(enum lt9611_active_sink sink)
+{
+	switch (sink) {
+	case LT9611_SINK_HDMI:
+		return "hdmi";
+	case LT9611_SINK_DSI_FALLBACK:
+		return "dsi";
+	default:
+		return "none";
+	}
+}
+
+static bool lt9611_is_output_muted(struct lt9611 *lt9611)
+{
+	ktime_t until = READ_ONCE(lt9611->mute_until);
+
+	return until != 0 && ktime_before(ktime_get_boottime(), until);
+}
+
+static int lt9611_resolve_fallback_panel(struct lt9611 *lt9611, bool allow_defer)
+{
+	struct device_node *sup_np;
+	struct drm_panel *panel;
+
+	if (lt9611->fallback_panel)
+		return 0;
+	if (!lt9611->fallback_panel_np || lt9611->fallback_absent)
+		return -ENODEV;
+
+	panel = of_drm_find_panel(lt9611->fallback_panel_np);
+	if (!IS_ERR(panel)) {
+		/*
+		 * Disable panel-simple's default 1000 ms runtime-PM autosuspend
+		 * delay so drm_panel_unprepare() powers down REG_POWERON and
+		 * the backlight synchronously BEFORE mdss_dsi0 stops MIPI video,
+		 * avoiding post-video BIST solid-color flashes on V2.0 panels.
+		 */
+		if (panel->dev)
+			pm_runtime_set_autosuspend_delay(panel->dev, 0);
+		lt9611->fallback_panel = panel;
+		dev_info(lt9611->dev,
+			 "registered %u-lane local DSI fallback panel (%pOFn)\n",
+			 lt9611->fallback_dsi_lanes, lt9611->fallback_panel_np);
+		return 0;
+	}
+
+	if (PTR_ERR(panel) != -EPROBE_DEFER) {
+		lt9611->fallback_absent = true;
+		return PTR_ERR(panel);
+	}
+
+	/*
+	 * Distinguish "DSI panel driver not bound yet" from "DSI ribbon cable
+	 * physically unplugged": the panel's I2C regulator (13-0045) probes
+	 * synchronously at subsys_initcall time. Once i2c13 has instantiated
+	 * the client, client->dev.driver == NULL means hardware NACKed (-EIO).
+	 */
+	sup_np = of_parse_phandle(lt9611->fallback_panel_np, "power-supply", 0);
+	if (sup_np) {
+		struct i2c_client *sup_client = of_find_i2c_device_by_node(sup_np);
+
+		of_node_put(sup_np);
+		if (sup_client) {
+			bool bound = sup_client->dev.driver != NULL;
+
+			put_device(&sup_client->dev);
+			if (!bound) {
+				lt9611->fallback_absent = true;
+				dev_info(lt9611->dev,
+					 "fallback DSI panel not detected on I2C; running in HDMI-only mode\n");
+				return -ENODEV;
+			}
+		}
+	}
+
+	return allow_defer ? -EPROBE_DEFER : -ENODEV;
+}
+
+static bool lt9611_has_fallback(struct lt9611 *lt9611)
+{
+	if (!lt9611->fallback_panel_np || lt9611->fallback_absent)
+		return false;
+	if (!lt9611->fallback_panel)
+		lt9611_resolve_fallback_panel(lt9611, false);
+	return lt9611->fallback_panel != NULL;
+}
+
+static enum lt9611_active_sink lt9611_desired_sink(struct lt9611 *lt9611)
+{
+	bool hdmi_up = lt9611->hdmi_status == connector_status_connected;
+	bool dsi_avail = lt9611_has_fallback(lt9611);
+
+	switch (lt9611->output_policy) {
+	case LT9611_OUTPUT_HDMI:
+		return hdmi_up ? LT9611_SINK_HDMI : LT9611_SINK_NONE;
+	case LT9611_OUTPUT_DSI:
+		return dsi_avail ? LT9611_SINK_DSI_FALLBACK : LT9611_SINK_NONE;
+	case LT9611_OUTPUT_AUTO:
+	default:
+		if (hdmi_up)
+			return LT9611_SINK_HDMI;
+		if (dsi_avail)
+			return LT9611_SINK_DSI_FALLBACK;
+		return LT9611_SINK_NONE;
+	}
+}
+
+static void lt9611_configure_dsi_params(struct lt9611 *lt9611,
+					struct mipi_dsi_device *dsi,
+					enum lt9611_active_sink sink)
+{
+	if (!dsi)
+		return;
+
+	dsi->format = MIPI_DSI_FMT_RGB888;
+	if (sink == LT9611_SINK_DSI_FALLBACK) {
+		dsi->lanes = lt9611->fallback_dsi_lanes;
+		dsi->mode_flags = MIPI_DSI_MODE_VIDEO |
+				  MIPI_DSI_MODE_VIDEO_SYNC_PULSE |
+				  MIPI_DSI_MODE_LPM |
+				  MIPI_DSI_MODE_VIDEO_HSE;
+	} else {
+		dsi->lanes = 4;
+		dsi->mode_flags = MIPI_DSI_MODE_VIDEO |
+				  MIPI_DSI_MODE_VIDEO_SYNC_PULSE |
+				  MIPI_DSI_MODE_VIDEO_HSE;
+	}
+}
+
+static void lt9611_notify_hotplug(struct lt9611 *lt9611,
+				  enum drm_connector_status status)
+{
+	drm_bridge_hpd_notify(&lt9611->bridge, status);
+}
+
+static void lt9611_evaluate_sink_change(struct lt9611 *lt9611, bool force_reprobe)
+{
+	enum lt9611_active_sink desired;
+	enum drm_connector_status target_status;
+	bool need_switch_pulse = false;
+
+	mutex_lock(&lt9611->ocm_lock);
+	desired = lt9611_desired_sink(lt9611);
+
+	if (desired == LT9611_SINK_NONE) {
+		lt9611->hpd_pulsing = false;
+		lt9611->hpd_switch_retries = 0;
+		lt9611->exposed_sink = LT9611_SINK_NONE;
+		lt9611->status = connector_status_disconnected;
+		if (lt9611->active_sink == LT9611_SINK_NONE)
+			lt9611_configure_dsi_params(lt9611, lt9611->dsi0,
+						    LT9611_SINK_HDMI);
+		target_status = connector_status_disconnected;
+		mutex_unlock(&lt9611->ocm_lock);
+
+		cancel_delayed_work_sync(&lt9611->hpd_switch_work);
+		lt9611_notify_hotplug(lt9611, target_status);
+		return;
+	}
+
+	/*
+	 * Switching between two live sinks (HDMI <-> DSI fallback) or forcing
+	 * a policy reprobe requires a clean disconnected -> connected HPD pulse
+	 * so KMS/Mutter tears down the active CRTC/PLL at the old lane count
+	 * before reading the new sink's EDID and validating modes.
+	 */
+	if (force_reprobe ||
+	    (lt9611->exposed_sink != LT9611_SINK_NONE &&
+	     lt9611->exposed_sink != desired) ||
+	    (lt9611->active_sink != LT9611_SINK_NONE &&
+	     lt9611->active_sink != desired)) {
+		need_switch_pulse = true;
+	}
+
+	if (need_switch_pulse) {
+		lt9611->hpd_pulsing = true;
+		lt9611->hpd_switch_retries = 0;
+		lt9611->status = connector_status_disconnected;
+		dev_info(lt9611->dev,
+			 "switching display output %s -> %s\n",
+			 lt9611_sink_name(lt9611->exposed_sink),
+			 lt9611_sink_name(desired));
+		mutex_unlock(&lt9611->ocm_lock);
+
+		mod_delayed_work(system_dfl_wq, &lt9611->hpd_switch_work,
+				 msecs_to_jiffies(180));
+		lt9611_notify_hotplug(lt9611, connector_status_disconnected);
+		return;
+	}
+
+	lt9611->hpd_pulsing = false;
+	lt9611->exposed_sink = desired;
+	lt9611->status = connector_status_connected;
+	if (lt9611->active_sink == LT9611_SINK_NONE)
+		lt9611_configure_dsi_params(lt9611, lt9611->dsi0, desired);
+	mutex_unlock(&lt9611->ocm_lock);
+
+	lt9611_notify_hotplug(lt9611, connector_status_connected);
+}
+
+static void lt9611_hpd_switch_work_fn(struct work_struct *work)
+{
+	struct lt9611 *lt9611 = container_of(work, struct lt9611,
+					     hpd_switch_work.work);
+	enum lt9611_active_sink desired;
+	enum drm_connector_status notify_status;
+
+	mutex_lock(&lt9611->ocm_lock);
+	desired = lt9611_desired_sink(lt9611);
+
+	if (desired != LT9611_SINK_NONE &&
+	    lt9611->active_sink != LT9611_SINK_NONE &&
+	    lt9611->active_sink != desired &&
+	    lt9611->hpd_switch_retries < 4) {
+		lt9611->hpd_switch_retries++;
+		mutex_unlock(&lt9611->ocm_lock);
+		schedule_delayed_work(&lt9611->hpd_switch_work,
+				      msecs_to_jiffies(100));
+		return;
+	}
+
+	lt9611->hpd_pulsing = false;
+	lt9611->hpd_switch_retries = 0;
+	lt9611->exposed_sink = desired;
+	if (desired == LT9611_SINK_NONE) {
+		lt9611->status = connector_status_disconnected;
+		if (lt9611->active_sink == LT9611_SINK_NONE)
+			lt9611_configure_dsi_params(lt9611, lt9611->dsi0,
+						    LT9611_SINK_HDMI);
+	} else {
+		lt9611->status = connector_status_connected;
+		lt9611_configure_dsi_params(lt9611, lt9611->dsi0, desired);
+		if (desired == LT9611_SINK_DSI_FALLBACK &&
+		    lt9611->active_sink == LT9611_SINK_NONE)
+			lt9611_mipi_rx_highz(lt9611);
+	}
+	notify_status = lt9611->status;
+	mutex_unlock(&lt9611->ocm_lock);
+
+	lt9611_notify_hotplug(lt9611, notify_status);
 }
 
 static int lt9611_mipi_input_digital(struct lt9611 *lt9611,
@@ -666,11 +984,13 @@ static irqreturn_t lt9611_irq_thread_handler(int irq, void *dev_id)
 	 * or entering DPMS standby, and some monitors hold HPD low continuously
 	 * throughout DPMS standby while keeping DDC (+5V EDID EEPROM at 0x50)
 	 * powered. Debounce transient HPD pulses, and when already in DPMS
-	 * sleep, verify via DDC whether the sink is genuinely unplugged before
-	 * tearing down the connector (which would prevent mouse/keyboard wake).
+	 * sleep on HDMI, verify via DDC whether the sink is genuinely unplugged
+	 * before tearing down the connector (which would prevent wake).
 	 */
-	if (!connected && lt9611->status == connector_status_connected) {
-		int max_polls = lt9611->sleep ? 30 : 18;
+	if (!connected && lt9611->hdmi_status == connector_status_connected) {
+		bool hdmi_sleeping = lt9611->sleep &&
+				     lt9611->exposed_sink != LT9611_SINK_DSI_FALLBACK;
+		int max_polls = hdmi_sleeping ? 30 : 18;
 
 		for (i = 0; i < max_polls; i++) {
 			msleep(50);
@@ -686,7 +1006,7 @@ static irqreturn_t lt9611_irq_thread_handler(int irq, void *dev_id)
 			}
 		}
 
-		if (!connected && lt9611->sleep && !lt9611_read_edid(lt9611)) {
+		if (!connected && hdmi_sleeping && !lt9611_read_edid(lt9611)) {
 			connected = true;
 			dev_info(lt9611->dev,
 				 "HPD low during DPMS sleep but DDC EDID responsive; keeping connected for wakeup\n");
@@ -695,8 +1015,8 @@ static irqreturn_t lt9611_irq_thread_handler(int irq, void *dev_id)
 
 	new_status = connected ? connector_status_connected :
 				 connector_status_disconnected;
-	if (new_status != lt9611->status) {
-		lt9611->status = new_status;
+	if (new_status != lt9611->hdmi_status) {
+		lt9611->hdmi_status = new_status;
 		if (connected) {
 			dev_info(lt9611->dev, "hdmi cable connected\n");
 		} else {
@@ -704,7 +1024,15 @@ static irqreturn_t lt9611_irq_thread_handler(int irq, void *dev_id)
 			dev_info(lt9611->dev, "hdmi cable disconnected\n");
 		}
 
-		drm_bridge_hpd_notify(&lt9611->bridge, new_status);
+		if (!lt9611_has_fallback(lt9611) &&
+		    lt9611->output_policy == LT9611_OUTPUT_AUTO) {
+			lt9611->status = new_status;
+			lt9611->exposed_sink = connected ? LT9611_SINK_HDMI :
+							   LT9611_SINK_NONE;
+			drm_bridge_hpd_notify(&lt9611->bridge, new_status);
+		} else {
+			lt9611_evaluate_sink_change(lt9611, false);
+		}
 	}
 
 	return IRQ_HANDLED;
@@ -828,26 +1156,54 @@ static enum drm_connector_status
 lt9611_bridge_detect(struct drm_bridge *bridge, struct drm_connector *connector)
 {
 	struct lt9611 *lt9611 = bridge_to_lt9611(bridge);
+	enum lt9611_active_sink desired;
 	unsigned int reg_val = 0;
 	int connected;
 	int ret;
+
+	if (READ_ONCE(lt9611->hpd_pulsing))
+		return connector_status_disconnected;
 
 	ret = lt9611_reg_read_retry(lt9611, 0x825e, &reg_val);
 	if (ret) {
 		dev_warn(lt9611->dev,
 			 "failed to read HPD status (%d), keeping last status\n",
 			 ret);
+	} else {
+		connected = reg_val & (BIT(2) | BIT(0));
+		if (!connected && lt9611->sleep &&
+		    lt9611->exposed_sink != LT9611_SINK_DSI_FALLBACK &&
+		    lt9611->hdmi_status == connector_status_connected &&
+		    !lt9611_read_edid(lt9611))
+			connected = 1;
+
+		lt9611->hdmi_status = connected ? connector_status_connected :
+						  connector_status_disconnected;
+	}
+
+	if (!lt9611_has_fallback(lt9611) &&
+	    lt9611->output_policy == LT9611_OUTPUT_AUTO) {
+		lt9611->status = lt9611->hdmi_status;
+		lt9611->exposed_sink =
+			(lt9611->status == connector_status_connected) ?
+			LT9611_SINK_HDMI : LT9611_SINK_NONE;
 		return lt9611->status;
 	}
 
-	connected = reg_val & (BIT(2) | BIT(0));
-	if (!connected && lt9611->sleep &&
-	    lt9611->status == connector_status_connected &&
-	    !lt9611_read_edid(lt9611))
-		connected = 1;
-
-	lt9611->status = connected ? connector_status_connected :
-				     connector_status_disconnected;
+	mutex_lock(&lt9611->ocm_lock);
+	if (lt9611->hpd_pulsing) {
+		mutex_unlock(&lt9611->ocm_lock);
+		return connector_status_disconnected;
+	}
+	desired = lt9611_desired_sink(lt9611);
+	lt9611->exposed_sink = desired;
+	lt9611->status = (desired != LT9611_SINK_NONE) ?
+			 connector_status_connected :
+			 connector_status_disconnected;
+	if (lt9611->active_sink == LT9611_SINK_NONE &&
+	    desired != LT9611_SINK_NONE)
+		lt9611_configure_dsi_params(lt9611, lt9611->dsi0, desired);
+	mutex_unlock(&lt9611->ocm_lock);
 
 	return lt9611->status;
 }
@@ -981,7 +1337,7 @@ static void lt9611_pcr_work_fn(struct work_struct *work)
 	struct lt9611 *lt9611 = container_of(work, struct lt9611, pcr_work.work);
 
 	mutex_lock(&lt9611->ocm_lock);
-	if (!lt9611->video_on) {
+	if (!lt9611->video_on || lt9611->active_sink != LT9611_SINK_HDMI) {
 		mutex_unlock(&lt9611->ocm_lock);
 		return;
 	}
@@ -992,9 +1348,206 @@ static void lt9611_pcr_work_fn(struct work_struct *work)
 	msleep(400);
 
 	mutex_lock(&lt9611->ocm_lock);
-	if (lt9611->video_on)
+	if (lt9611->video_on && lt9611->active_sink == LT9611_SINK_HDMI)
 		lt9611_video_check(lt9611);
 	mutex_unlock(&lt9611->ocm_lock);
+}
+
+static void lt9611_fallback_dsi_write(struct mipi_dsi_device *dsi,
+				      u16 addr, u32 val)
+{
+	u8 data[6] = {
+		addr & 0xff,
+		(addr >> 8) & 0xff,
+		val & 0xff,
+		(val >> 8) & 0xff,
+		(val >> 16) & 0xff,
+		(val >> 24) & 0xff,
+	};
+
+	if (!dsi)
+		return;
+
+	mipi_dsi_generic_write(dsi, data, sizeof(data));
+}
+
+static void lt9611_fallback_tc358762_init(struct lt9611 *lt9611,
+					  const struct drm_display_mode *mode)
+{
+	struct mipi_dsi_device *dsi = lt9611->dsi0;
+	u32 lcdctrl;
+
+	if (!dsi)
+		return;
+
+	/*
+	 * Initialize official V1 TC358762 DSI-to-DPI bridge over LP generic
+	 * writes (harmlessly ignored in <2 ms by V2.0 CL8206V + ICN6211).
+	 */
+	lt9611_fallback_dsi_write(dsi, TC358762_DSI_LANEENABLE, 0x03);
+	lt9611_fallback_dsi_write(dsi, TC358762_PPI_D0S_CLRSIPOCOUNT, 5);
+	lt9611_fallback_dsi_write(dsi, TC358762_PPI_D1S_CLRSIPOCOUNT, 5);
+	lt9611_fallback_dsi_write(dsi, TC358762_PPI_D0S_ATMR, 0);
+	lt9611_fallback_dsi_write(dsi, TC358762_PPI_D1S_ATMR, 0);
+	lt9611_fallback_dsi_write(dsi, TC358762_PPI_LPTXTIMECNT, 3);
+	lt9611_fallback_dsi_write(dsi, TC358762_SPICMR, 0x00);
+
+	lcdctrl = (1U << 20) | BIT(8) | BIT(6) | BIT(4);
+	if (mode->flags & DRM_MODE_FLAG_NHSYNC)
+		lcdctrl |= BIT(17);
+	if (mode->flags & DRM_MODE_FLAG_NVSYNC)
+		lcdctrl |= BIT(19);
+
+	lt9611_fallback_dsi_write(dsi, TC358762_LCDCTRL, lcdctrl);
+	lt9611_fallback_dsi_write(dsi, TC358762_SYSCTRL, 0x040f);
+	usleep_range(1500, 2500);
+	lt9611_fallback_dsi_write(dsi, TC358762_PPI_STARTPPI, 1);
+	lt9611_fallback_dsi_write(dsi, TC358762_DSI_STARTDSI, 1);
+	usleep_range(1500, 2500);
+}
+
+static const struct drm_edid *lt9611_alloc_fallback_edid(void)
+{
+	/*
+	 * VESA E-EDID 1.4 block for the 7-inch 800x480@60.01Hz (27.82 MHz)
+	 * RPi DSI panel (154 x 86 mm active area, IEC 61966-2-1 sRGB primaries,
+	 * no CEA extension so DRM treats the fallback link as pure RGB video
+	 * without HDMI InfoFrames or HDMI audio).
+	 */
+	u8 edid[128] = {
+		0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00,
+		0x4a, 0x09, 0x07, 0x08, 0x01, 0x00, 0x00, 0x00,
+		0x01, 0x24, 0x01, 0x04, 0xa0, 0x0f, 0x09, 0x78,
+		0x06,
+		/* sRGB chromaticity coordinates */
+		0xee, 0x91, 0xa3, 0x54, 0x4c, 0x99, 0x26, 0x0f, 0x50, 0x54,
+		/* Established & Standard timings: none (native 800x480 only) */
+		0x00, 0x00, 0x00,
+		0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+		0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+		/* DTD 1: 800x480 @ 60.01Hz, 27.82 MHz, 909x510 total, 154x86 mm */
+		0xde, 0x0a, 0x20, 0x6d, 0x30, 0xe0, 0x1e, 0x10,
+		0x3b, 0x04, 0x72, 0x00, 0x9a, 0x56, 0x00, 0x00,
+		0x00, 0x18,
+		/* Descriptor 2: Monitor Name "RPi 7\" DSI" */
+		0x00, 0x00, 0x00, 0xfc, 0x00,
+		'R', 'P', 'i', ' ', '7', '"', ' ', 'D', 'S', 'I', '\n', ' ', ' ',
+		/* Descriptor 3: Serial String "FV01-DSI0" */
+		0x00, 0x00, 0x00, 0xff, 0x00,
+		'F', 'V', '0', '1', '-', 'D', 'S', 'I', '0', '\n', ' ', ' ', ' ',
+		/* Descriptor 4: Range Limits 50-75 Hz, 25-40 kHz, max 40 MHz */
+		0x00, 0x00, 0x00, 0xfd, 0x00,
+		0x32, 0x4b, 0x19, 0x28, 0x04, 0x00, 0x0a, 0x20,
+		0x20, 0x20, 0x20, 0x20, 0x20,
+		0x00, 0x00
+	};
+	u8 sum = 0;
+	int i;
+
+	for (i = 0; i < 127; i++)
+		sum += edid[i];
+	edid[127] = (u8)(0x100 - sum);
+
+	return drm_edid_alloc(edid, sizeof(edid));
+}
+
+static void lt9611_enable_hdmi_hw_locked(struct lt9611 *lt9611,
+					 const struct drm_display_mode *mode,
+					 bool is_hdmi,
+					 struct drm_connector *connector,
+					 struct drm_atomic_commit *state)
+{
+	static const struct reg_sequence wake_cfg[] = {
+		{ 0x80ee, 0x01 },
+		{ 0x8023, 0x00 },
+		{ 0x8101, 0x18 },
+		{ 0x8102, 0x12 },
+		{ 0x8123, 0x40 },
+		{ 0x8130, 0x6a },
+		{ 0x8011, 0xfa },
+	};
+	unsigned int postdiv;
+
+	if (lt9611->sleep) {
+		if (lt9611_multi_write_retry(lt9611, wake_cfg,
+					     ARRAY_SIZE(wake_cfg))) {
+			int err = lt9611_multi_write_retry(lt9611, wake_cfg,
+							   ARRAY_SIZE(wake_cfg));
+			if (err) {
+				lt9611_hw_recover(lt9611, err);
+				lt9611_multi_write_retry(lt9611, wake_cfg,
+							 ARRAY_SIZE(wake_cfg));
+			}
+		}
+		lt9611->sleep = false;
+	}
+
+	lt9611->power_on = false;
+	if (lt9611_power_on(lt9611)) {
+		dev_err(lt9611->dev, "power on failed\n");
+		return;
+	}
+
+	lt9611_mipi_input_analog(lt9611);
+	lt9611_mipi_input_digital(lt9611, mode);
+	lt9611_pll_setup(lt9611, mode, &postdiv);
+	lt9611_mipi_video_setup(lt9611, mode);
+	lt9611_pcr_setup(lt9611, mode, postdiv);
+
+	if (connector && state)
+		drm_atomic_helper_connector_hdmi_update_infoframes(connector, state);
+	lt9611_hdmi_tx_digital(lt9611, is_hdmi);
+	lt9611_hdmi_tx_phy(lt9611);
+
+	msleep(50);
+
+	/* Enable HDMI output */
+	lt9611_reg_write_retry(lt9611, 0x8130, 0xea);
+	lt9611->video_on = true;
+}
+
+static void lt9611_mute_work_fn(struct work_struct *work)
+{
+	struct lt9611 *lt9611 = container_of(work, struct lt9611, mute_work.work);
+	struct drm_display_mode mode;
+	enum lt9611_active_sink sink;
+	bool is_hdmi;
+
+	if (lt9611_is_output_muted(lt9611))
+		return;
+
+	mutex_lock(&lt9611->ocm_lock);
+	if (!lt9611->muted_while_active ||
+	    lt9611->active_sink == LT9611_SINK_NONE) {
+		lt9611->muted_while_active = false;
+		mutex_unlock(&lt9611->ocm_lock);
+		return;
+	}
+
+	sink = lt9611->active_sink;
+	drm_mode_copy(&mode, &lt9611->muted_mode);
+	is_hdmi = lt9611->muted_is_hdmi;
+	lt9611->muted_while_active = false;
+
+	if (sink == LT9611_SINK_HDMI) {
+		lt9611_enable_hdmi_hw_locked(lt9611, &mode, is_hdmi, NULL, NULL);
+		mutex_unlock(&lt9611->ocm_lock);
+		schedule_delayed_work(&lt9611->pcr_work, msecs_to_jiffies(100));
+		return;
+	}
+	mutex_unlock(&lt9611->ocm_lock);
+
+	if (sink == LT9611_SINK_DSI_FALLBACK) {
+		if (lt9611->fallback_panel && !lt9611->fallback_prepared) {
+			drm_panel_prepare(lt9611->fallback_panel);
+			lt9611->fallback_prepared = true;
+		}
+		lt9611_fallback_tc358762_init(lt9611, &mode);
+		if (lt9611->fallback_panel && !lt9611->fallback_enabled) {
+			drm_panel_enable(lt9611->fallback_panel);
+			lt9611->fallback_enabled = true;
+		}
+	}
 }
 
 /* bridge funcs */
@@ -1006,7 +1559,6 @@ static void lt9611_bridge_atomic_enable(struct drm_bridge *bridge,
 	struct drm_connector_state *conn_state;
 	struct drm_crtc_state *crtc_state;
 	struct drm_display_mode *mode;
-	unsigned int postdiv;
 
 	connector = drm_atomic_get_new_connector_for_encoder(state, bridge->encoder);
 	if (WARN_ON(!connector))
@@ -1025,30 +1577,42 @@ static void lt9611_bridge_atomic_enable(struct drm_bridge *bridge,
 	cancel_delayed_work_sync(&lt9611->pcr_work);
 
 	mutex_lock(&lt9611->ocm_lock);
-
-	lt9611->power_on = false;
-	if (lt9611_power_on(lt9611)) {
-		dev_err(lt9611->dev, "power on failed\n");
+	if (lt9611_is_output_muted(lt9611)) {
+		drm_mode_copy(&lt9611->muted_mode, mode);
+		lt9611->muted_is_hdmi = connector->display_info.is_hdmi;
+		lt9611->muted_while_active = true;
 		mutex_unlock(&lt9611->ocm_lock);
 		return;
 	}
+	lt9611->muted_while_active = false;
+	mutex_unlock(&lt9611->ocm_lock);
 
-	lt9611_mipi_input_analog(lt9611);
-	lt9611_mipi_input_digital(lt9611, mode);
-	lt9611_pll_setup(lt9611, mode, &postdiv);
-	lt9611_mipi_video_setup(lt9611, mode);
-	lt9611_pcr_setup(lt9611, mode, postdiv);
+	if (lt9611->active_sink == LT9611_SINK_DSI_FALLBACK) {
+		/*
+		 * mdss_dsi0 7nm PHY/PLL and Video Mode framing are already
+		 * active when bridge->atomic_enable runs. Power up the DSI
+		 * panel regulator and release bridge reset now so V2.0 ICN6211
+		 * locks directly onto live MIPI HS video with minimal BIST
+		 * solid-color exposure.
+		 */
+		if (lt9611->fallback_panel && !lt9611->fallback_prepared) {
+			drm_panel_prepare(lt9611->fallback_panel);
+			lt9611->fallback_prepared = true;
+		}
 
-	drm_atomic_helper_connector_hdmi_update_infoframes(connector, state);
-	lt9611_hdmi_tx_digital(lt9611, connector->display_info.is_hdmi);
-	lt9611_hdmi_tx_phy(lt9611);
+		lt9611_fallback_tc358762_init(lt9611, mode);
 
-	msleep(50);
+		if (lt9611->fallback_panel && !lt9611->fallback_enabled) {
+			drm_panel_enable(lt9611->fallback_panel);
+			lt9611->fallback_enabled = true;
+		}
+		return;
+	}
 
-	/* Enable HDMI output */
-	lt9611_reg_write_retry(lt9611, 0x8130, 0xea);
-	lt9611->video_on = true;
-
+	mutex_lock(&lt9611->ocm_lock);
+	lt9611_enable_hdmi_hw_locked(lt9611, mode,
+				     connector->display_info.is_hdmi,
+				     connector, state);
 	mutex_unlock(&lt9611->ocm_lock);
 
 	/*
@@ -1067,6 +1631,31 @@ static void lt9611_bridge_atomic_disable(struct drm_bridge *bridge,
 
 	lt9611->video_on = false;
 	cancel_delayed_work_sync(&lt9611->pcr_work);
+
+	mutex_lock(&lt9611->ocm_lock);
+	if (lt9611->muted_while_active) {
+		lt9611->muted_while_active = false;
+		mutex_unlock(&lt9611->ocm_lock);
+		return;
+	}
+	mutex_unlock(&lt9611->ocm_lock);
+
+	if (lt9611->active_sink == LT9611_SINK_DSI_FALLBACK) {
+		/*
+		 * Shut down the DSI panel regulator & backlight BEFORE
+		 * msm_dsi_manager_bridge_disable() stops MIPI video so the
+		 * V2.0 panel never flashes BIST colors during turn-off.
+		 */
+		if (lt9611->fallback_panel && lt9611->fallback_enabled) {
+			drm_panel_disable(lt9611->fallback_panel);
+			lt9611->fallback_enabled = false;
+		}
+		if (lt9611->fallback_panel && lt9611->fallback_prepared) {
+			drm_panel_unprepare(lt9611->fallback_panel);
+			lt9611->fallback_prepared = false;
+		}
+		return;
+	}
 
 	mutex_lock(&lt9611->ocm_lock);
 
@@ -1106,10 +1695,7 @@ static struct mipi_dsi_device *lt9611_attach_dsi(struct lt9611 *lt9611,
 		return dsi;
 	}
 
-	dsi->lanes = 4;
-	dsi->format = MIPI_DSI_FMT_RGB888;
-	dsi->mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_SYNC_PULSE |
-			  MIPI_DSI_MODE_VIDEO_HSE;
+	lt9611_configure_dsi_params(lt9611, dsi, lt9611->exposed_sink);
 
 	ret = devm_mipi_dsi_attach(dev, dsi);
 	if (ret < 0) {
@@ -1135,6 +1721,19 @@ static enum drm_mode_status lt9611_bridge_mode_valid(struct drm_bridge *bridge,
 						     const struct drm_display_mode *mode)
 {
 	struct lt9611 *lt9611 = bridge_to_lt9611(bridge);
+	enum lt9611_active_sink sink = lt9611_desired_sink(lt9611);
+
+	if (sink != LT9611_SINK_NONE)
+		lt9611_configure_dsi_params(lt9611, lt9611->dsi0, sink);
+
+	if (sink == LT9611_SINK_DSI_FALLBACK) {
+		if (mode->hdisplay != 800 || mode->vdisplay != 480)
+			return MODE_PANEL;
+		return MODE_OK;
+	}
+
+	if (lt9611->max_tmds_khz && mode->clock > lt9611->max_tmds_khz)
+		return MODE_CLOCK_HIGH;
 
 	if (mode->hdisplay > 3840)
 		return MODE_BAD_HVALUE;
@@ -1150,6 +1749,7 @@ static void lt9611_bridge_atomic_pre_enable(struct drm_bridge *bridge,
 					    struct drm_atomic_commit *state)
 {
 	struct lt9611 *lt9611 = bridge_to_lt9611(bridge);
+	enum lt9611_active_sink sink;
 	static const struct reg_sequence reg_cfg[] = {
 		{ 0x80ee, 0x01 },
 		{ 0x8023, 0x00 },
@@ -1161,6 +1761,35 @@ static void lt9611_bridge_atomic_pre_enable(struct drm_bridge *bridge,
 	};
 
 	mutex_lock(&lt9611->ocm_lock);
+	sink = lt9611_desired_sink(lt9611);
+	if (sink == LT9611_SINK_NONE)
+		sink = (lt9611->exposed_sink == LT9611_SINK_DSI_FALLBACK) ?
+		       LT9611_SINK_DSI_FALLBACK : LT9611_SINK_HDMI;
+
+	lt9611->active_sink = sink;
+	lt9611->exposed_sink = sink;
+	lt9611_configure_dsi_params(lt9611, lt9611->dsi0, sink);
+
+	if (lt9611_is_output_muted(lt9611)) {
+		if (sink == LT9611_SINK_DSI_FALLBACK) {
+			lt9611_mipi_rx_highz(lt9611);
+			lt9611->sleep = true;
+			lt9611->power_on = false;
+		} else {
+			lt9611_sleep_setup(lt9611);
+		}
+		mutex_unlock(&lt9611->ocm_lock);
+		return;
+	}
+
+	if (sink == LT9611_SINK_DSI_FALLBACK) {
+		lt9611_mipi_rx_highz(lt9611);
+		lt9611->sleep = true;
+		lt9611->power_on = false;
+		mutex_unlock(&lt9611->ocm_lock);
+		return;
+	}
+
 	if (!lt9611->sleep) {
 		mutex_unlock(&lt9611->ocm_lock);
 		return;
@@ -1187,7 +1816,14 @@ static void lt9611_bridge_atomic_post_disable(struct drm_bridge *bridge,
 	struct lt9611 *lt9611 = bridge_to_lt9611(bridge);
 
 	mutex_lock(&lt9611->ocm_lock);
-	lt9611_sleep_setup(lt9611);
+	lt9611->muted_while_active = false;
+	if (lt9611->active_sink == LT9611_SINK_DSI_FALLBACK)
+		lt9611_mipi_rx_highz(lt9611);
+	else
+		lt9611_sleep_setup(lt9611);
+	lt9611->active_sink = LT9611_SINK_NONE;
+	lt9611_configure_dsi_params(lt9611, lt9611->dsi0,
+				    lt9611_desired_sink(lt9611));
 	mutex_unlock(&lt9611->ocm_lock);
 }
 
@@ -1195,6 +1831,16 @@ static const struct drm_edid *lt9611_bridge_edid_read(struct drm_bridge *bridge,
 						      struct drm_connector *connector)
 {
 	struct lt9611 *lt9611 = bridge_to_lt9611(bridge);
+	enum lt9611_active_sink sink;
+
+	mutex_lock(&lt9611->ocm_lock);
+	sink = lt9611_desired_sink(lt9611);
+	if (sink != LT9611_SINK_NONE)
+		lt9611_configure_dsi_params(lt9611, lt9611->dsi0, sink);
+	mutex_unlock(&lt9611->ocm_lock);
+
+	if (sink == LT9611_SINK_DSI_FALLBACK)
+		return lt9611_alloc_fallback_edid();
 
 	lt9611_power_on(lt9611);
 	return drm_edid_read_custom(connector, lt9611_get_edid_block, lt9611);
@@ -1331,8 +1977,13 @@ lt9611_hdmi_tmds_char_rate_valid(const struct drm_bridge *bridge,
 				 const struct drm_display_mode *mode,
 				 unsigned long long tmds_rate)
 {
-	/* 297 MHz for 4k@30 mode */
-	if (tmds_rate > 297000000)
+	const struct lt9611 *lt9611 = container_of(bridge, struct lt9611, bridge);
+	unsigned long long limit = 297000000ULL;
+
+	if (lt9611->max_tmds_khz)
+		limit = (unsigned long long)lt9611->max_tmds_khz * 1000ULL;
+
+	if (tmds_rate > limit)
 		return MODE_CLOCK_HIGH;
 
 	return MODE_OK;
@@ -1342,6 +1993,9 @@ static int lt9611_hdmi_audio_startup(struct drm_bridge *bridge,
 				     struct drm_connector *connector)
 {
 	struct lt9611 *lt9611 = bridge_to_lt9611(bridge);
+
+	if (lt9611->active_sink == LT9611_SINK_DSI_FALLBACK)
+		return -ENODEV;
 
 	regmap_write(lt9611->regmap, 0x82d6, 0x8c);
 	regmap_write(lt9611->regmap, 0x82d7, 0x04);
@@ -1360,6 +2014,9 @@ static int lt9611_hdmi_audio_prepare(struct drm_bridge *bridge,
 				     struct hdmi_codec_params *hparms)
 {
 	struct lt9611 *lt9611 = bridge_to_lt9611(bridge);
+
+	if (lt9611->active_sink == LT9611_SINK_DSI_FALLBACK)
+		return -ENODEV;
 
 	if (hparms->sample_rate == 48000)
 		regmap_write(lt9611->regmap, 0x840f, 0x2b);
@@ -1380,6 +2037,9 @@ static void lt9611_hdmi_audio_shutdown(struct drm_bridge *bridge,
 				       struct drm_connector *connector)
 {
 	struct lt9611 *lt9611 = bridge_to_lt9611(bridge);
+
+	if (lt9611->active_sink == LT9611_SINK_DSI_FALLBACK)
+		return;
 
 	drm_atomic_helper_connector_hdmi_clear_audio_infoframe(connector);
 
@@ -1418,9 +2078,154 @@ static const struct drm_bridge_funcs lt9611_bridge_funcs = {
 	.hdmi_audio_shutdown = lt9611_hdmi_audio_shutdown,
 };
 
+static ssize_t output_select_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	struct lt9611 *lt9611 = dev_get_drvdata(dev);
+	enum lt9611_output_policy p = READ_ONCE(lt9611->output_policy);
+
+	return sysfs_emit(buf, "%s %s %s\n",
+			  p == LT9611_OUTPUT_AUTO ? "[auto]" : "auto",
+			  p == LT9611_OUTPUT_HDMI ? "[hdmi]" : "hdmi",
+			  p == LT9611_OUTPUT_DSI  ? "[dsi]"  : "dsi");
+}
+
+static ssize_t output_select_store(struct device *dev,
+				   struct device_attribute *attr,
+				   const char *buf, size_t count)
+{
+	struct lt9611 *lt9611 = dev_get_drvdata(dev);
+	enum lt9611_output_policy new_policy;
+
+	if (sysfs_streq(buf, "auto"))
+		new_policy = LT9611_OUTPUT_AUTO;
+	else if (sysfs_streq(buf, "hdmi"))
+		new_policy = LT9611_OUTPUT_HDMI;
+	else if (sysfs_streq(buf, "dsi"))
+		new_policy = LT9611_OUTPUT_DSI;
+	else
+		return -EINVAL;
+
+	if (new_policy == LT9611_OUTPUT_DSI && !lt9611_has_fallback(lt9611))
+		return -ENODEV;
+
+	if (READ_ONCE(lt9611->output_policy) != new_policy) {
+		WRITE_ONCE(lt9611->output_policy, new_policy);
+		lt9611_evaluate_sink_change(lt9611, true);
+	}
+
+	return count;
+}
+static DEVICE_ATTR_RW(output_select);
+
+static ssize_t active_output_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	struct lt9611 *lt9611 = dev_get_drvdata(dev);
+	const char *fb_state = "disabled";
+
+	if (lt9611->fallback_panel_np)
+		fb_state = lt9611_has_fallback(lt9611) ? "present" : "absent";
+
+	return sysfs_emit(buf,
+			  "active=%s desired=%s hdmi_hpd=%s fallback_panel=%s lanes=%u\n",
+			  lt9611_sink_name(lt9611->active_sink),
+			  lt9611_sink_name(lt9611_desired_sink(lt9611)),
+			  lt9611->hdmi_status == connector_status_connected ?
+			  "connected" : "disconnected",
+			  fb_state,
+			  lt9611->dsi0 ? lt9611->dsi0->lanes : 0);
+}
+static DEVICE_ATTR_RO(active_output);
+
+static ssize_t max_tmds_khz_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct lt9611 *lt9611 = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", lt9611->max_tmds_khz);
+}
+
+static ssize_t max_tmds_khz_store(struct device *dev,
+				  struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct lt9611 *lt9611 = dev_get_drvdata(dev);
+	unsigned int val;
+	int ret;
+
+	ret = kstrtouint(buf, 0, &val);
+	if (ret)
+		return ret;
+	if (val && (val < 25000 || val > 297000))
+		return -EINVAL;
+
+	if (lt9611->max_tmds_khz != val) {
+		lt9611->max_tmds_khz = val;
+		if (lt9611->hdmi_status == connector_status_connected)
+			lt9611_evaluate_sink_change(lt9611, true);
+	}
+
+	return count;
+}
+static DEVICE_ATTR_RW(max_tmds_khz);
+
+static ssize_t output_mute_ms_show(struct device *dev,
+				   struct device_attribute *attr, char *buf)
+{
+	struct lt9611 *lt9611 = dev_get_drvdata(dev);
+	ktime_t until = READ_ONCE(lt9611->mute_until);
+	ktime_t now = ktime_get_boottime();
+	s64 rem_ms = 0;
+
+	if (until != 0 && ktime_before(now, until))
+		rem_ms = ktime_ms_delta(until, now);
+
+	return sysfs_emit(buf, "%lld\n", rem_ms);
+}
+
+static ssize_t output_mute_ms_store(struct device *dev,
+				    struct device_attribute *attr,
+				    const char *buf, size_t count)
+{
+	struct lt9611 *lt9611 = dev_get_drvdata(dev);
+	unsigned int val;
+	int ret;
+
+	ret = kstrtouint(buf, 0, &val);
+	if (ret)
+		return ret;
+	if (val > 15000)
+		return -EINVAL;
+
+	if (val == 0) {
+		WRITE_ONCE(lt9611->mute_until, 0);
+		mod_delayed_work(system_dfl_wq, &lt9611->mute_work, 0);
+	} else {
+		WRITE_ONCE(lt9611->mute_until,
+			   ktime_add_ms(ktime_get_boottime(), val));
+		mod_delayed_work(system_dfl_wq, &lt9611->mute_work,
+				 msecs_to_jiffies(val + 20));
+	}
+
+	return count;
+}
+static DEVICE_ATTR_RW(output_mute_ms);
+
+static struct attribute *lt9611_attrs[] = {
+	&dev_attr_output_select.attr,
+	&dev_attr_active_output.attr,
+	&dev_attr_max_tmds_khz.attr,
+	&dev_attr_output_mute_ms.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(lt9611);
+
 static int lt9611_parse_dt(struct device *dev,
 			   struct lt9611 *lt9611)
 {
+	u32 lanes = 1;
+
 	lt9611->dsi0_node = of_graph_get_remote_node(dev->of_node, 0, -1);
 	lt9611->dsi1_node = of_graph_get_remote_node(dev->of_node, 1, -1);
 
@@ -1431,9 +2236,21 @@ static int lt9611_parse_dt(struct device *dev,
 
 	lt9611->ac_mode = of_property_read_bool(dev->of_node, "lt,ac-mode");
 
+	lt9611->fallback_panel_np = of_parse_phandle(dev->of_node,
+						     "faiot,fallback-panel", 0);
+	if (!of_property_read_u32(dev->of_node, "faiot,fallback-dsi-lanes",
+				  &lanes) &&
+	    lanes >= 1 && lanes <= 4)
+		lt9611->fallback_dsi_lanes = lanes;
+	else
+		lt9611->fallback_dsi_lanes = 1;
+
 	lt9611->bridge.next_bridge = of_drm_get_bridge_by_endpoint(dev->of_node, 2, -1);
-	if (IS_ERR(lt9611->bridge.next_bridge))
+	if (IS_ERR(lt9611->bridge.next_bridge)) {
+		of_node_put(lt9611->fallback_panel_np);
+		lt9611->fallback_panel_np = NULL;
 		return PTR_ERR(lt9611->bridge.next_bridge);
+	}
 
 	return 0;
 }
@@ -1500,12 +2317,19 @@ static int lt9611_probe(struct i2c_client *client)
 
 	mutex_init(&lt9611->ocm_lock);
 	INIT_DELAYED_WORK(&lt9611->pcr_work, lt9611_pcr_work_fn);
+	INIT_DELAYED_WORK(&lt9611->hpd_switch_work, lt9611_hpd_switch_work_fn);
+	INIT_DELAYED_WORK(&lt9611->mute_work, lt9611_mute_work_fn);
 
 	lt9611->dev = dev;
 	lt9611->client = client;
 	lt9611->sleep = false;
 	lt9611->edid_valid = false;
+	lt9611->max_tmds_khz = 297000;
 	lt9611->status = connector_status_unknown;
+	lt9611->hdmi_status = connector_status_disconnected;
+	lt9611->output_policy = LT9611_OUTPUT_AUTO;
+	lt9611->active_sink = LT9611_SINK_NONE;
+	lt9611->exposed_sink = LT9611_SINK_NONE;
 
 	lt9611->regmap = devm_regmap_init(dev, NULL, lt9611,
 					  &lt9611_regmap_config);
@@ -1529,6 +2353,12 @@ static int lt9611_probe(struct i2c_client *client)
 	    (lt9611->dsi1_node && !of_find_mipi_dsi_host_by_node(lt9611->dsi1_node))) {
 		ret = dev_err_probe(dev, -EPROBE_DEFER, "failed to find dsi host\n");
 		goto err_of_put;
+	}
+
+	if (lt9611->fallback_panel_np) {
+		ret = lt9611_resolve_fallback_panel(lt9611, true);
+		if (ret == -EPROBE_DEFER)
+			goto err_of_put;
 	}
 
 	ret = lt9611_gpio_init(lt9611);
@@ -1570,6 +2400,26 @@ static int lt9611_probe(struct i2c_client *client)
 
 	/* Disable Audio InfoFrame, enabled by default */
 	regmap_update_bits(lt9611->regmap, 0x843d, LT9611_INFOFRAME_AUDIO, 0);
+
+	{
+		unsigned int hpd_val = 0;
+
+		if (!lt9611_reg_read_retry(lt9611, 0x825e, &hpd_val) &&
+		    (hpd_val & (BIT(2) | BIT(0))))
+			lt9611->hdmi_status = connector_status_connected;
+		else
+			lt9611->hdmi_status = connector_status_disconnected;
+
+		lt9611->exposed_sink = lt9611_desired_sink(lt9611);
+		lt9611->status = (lt9611->exposed_sink != LT9611_SINK_NONE) ?
+				 connector_status_connected :
+				 connector_status_disconnected;
+		if (lt9611->exposed_sink == LT9611_SINK_DSI_FALLBACK) {
+			lt9611_mipi_rx_highz(lt9611);
+			lt9611->sleep = true;
+			lt9611->power_on = false;
+		}
+	}
 
 	lt9611->bridge.of_node = client->dev.of_node;
 	lt9611->bridge.ops = DRM_BRIDGE_OP_DETECT | DRM_BRIDGE_OP_EDID |
@@ -1617,7 +2467,10 @@ static int lt9611_probe(struct i2c_client *client)
 
 err_remove_bridge:
 	lt9611->video_on = false;
+	WRITE_ONCE(lt9611->mute_until, 0);
+	cancel_delayed_work_sync(&lt9611->mute_work);
 	cancel_delayed_work_sync(&lt9611->pcr_work);
+	cancel_delayed_work_sync(&lt9611->hpd_switch_work);
 	drm_bridge_remove(&lt9611->bridge);
 
 err_disable_regulators:
@@ -1627,6 +2480,7 @@ err_disable_regulators:
 	regulator_bulk_disable(ARRAY_SIZE(lt9611->supplies), lt9611->supplies);
 
 err_of_put:
+	of_node_put(lt9611->fallback_panel_np);
 	of_node_put(lt9611->dsi1_node);
 	of_node_put(lt9611->dsi0_node);
 
@@ -1639,7 +2493,10 @@ static void lt9611_remove(struct i2c_client *client)
 
 	disable_irq(client->irq);
 	lt9611->video_on = false;
+	WRITE_ONCE(lt9611->mute_until, 0);
+	cancel_delayed_work_sync(&lt9611->mute_work);
 	cancel_delayed_work_sync(&lt9611->pcr_work);
+	cancel_delayed_work_sync(&lt9611->hpd_switch_work);
 	drm_bridge_remove(&lt9611->bridge);
 
 	gpiod_set_value_cansleep(lt9611->reset_gpio, 0);
@@ -1647,6 +2504,7 @@ static void lt9611_remove(struct i2c_client *client)
 		gpiod_set_value_cansleep(lt9611->enable_gpio, 0);
 	regulator_bulk_disable(ARRAY_SIZE(lt9611->supplies), lt9611->supplies);
 
+	of_node_put(lt9611->fallback_panel_np);
 	of_node_put(lt9611->dsi1_node);
 	of_node_put(lt9611->dsi0_node);
 }
@@ -1667,6 +2525,7 @@ static struct i2c_driver lt9611_driver = {
 	.driver = {
 		.name = "lt9611",
 		.of_match_table = lt9611_match_table,
+		.dev_groups = lt9611_groups,
 	},
 	.probe = lt9611_probe,
 	.remove = lt9611_remove,

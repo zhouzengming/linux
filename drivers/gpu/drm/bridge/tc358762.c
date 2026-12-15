@@ -138,12 +138,12 @@ static int tc358762_init(struct tc358762 *ctx)
 	tc358762_write(ctx, LCDCTRL, lcdctrl);
 
 	tc358762_write(ctx, SYSCTRL, 0x040f);
-	msleep(100);
+	usleep_range(5000, 10000);
 
 	tc358762_write(ctx, PPI_STARTPPI, PPI_START_FUNCTION);
 	tc358762_write(ctx, DSI_STARTDSI, DSI_RX_START);
 
-	msleep(100);
+	usleep_range(5000, 10000);
 
 	return tc358762_clear_error(ctx);
 }

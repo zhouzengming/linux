@@ -1,56 +1,78 @@
 /dts-v1/;
 /plugin/;
 
+#include <dt-bindings/gpio/gpio.h>
+
 /*
- * FV01 22-Pin RPi MIPI DSI Display + Touch Overlay (Port 1)
- * Mutually exclusive with onboard HDMI-OUT (lt9611@39) on mdss_dsi0:
- * - Disables lt9611@39 HDMI-OUT bridge.
- * - Enables i2c13 (QUP1_SE5 @ 0xa94000, GPIO 52/53) with RPi 7" MCU @ 0x45 and
- *   FocalTech FT5406 touch @ 0x38 (GPIO 0 reset, GPIO 1 IRQ).
- * - Attaches 2-lane DSI panel@0 (GPIO 43 reset) to mdss_dsi0 port@1.
+ * FV01 22-Pin Raspberry Pi 7" (800x480) MIPI DSI Display + Touch Overlay (Port 1 / J1003)
+ * Dynamic HDMI-priority dual-sink mode on mdss_dsi0:
+ * - Keeps onboard lt9611@39 HDMI-OUT bridge, hdmi-connector, and HDMI audio active.
+ * - Enables i2c13 (QUP1_SE5 @ 0xa94000, GPIO 52/53) with RPi 7" power/reset
+ *   MCU @ 0x45 and FocalTech FT5406 touch @ 0x38 (panel follower over DSI FPC).
+ * - Attaches 1-lane 800x480@60Hz RPi 7" DSI panel (667.6 Mbps > 600 MHz QCS6490
+ *   7nm DSI PLL floor) as LT9611's automatic fallback sink when HDMI is unplugged;
+ *   plugging in HDMI automatically powers down the DSI panel/backlight/touch and
+ *   switches mdss_dsi0 to 4-lane HDMI output.
  */
 
-&lt9611 {
-	status = "disabled";
+&{/} {
+	rpi_7inch_panel: panel-dsi0 {
+		compatible = "raspberrypi,7inch-dsi", "panel-dpi";
+		width-mm = <154>;
+		height-mm = <86>;
+		power-supply = <&rpi_panel_reg>;
+		enable-gpios = <&rpi_panel_reg 0 GPIO_ACTIVE_HIGH>;
+
+		panel-timing {
+			clock-frequency = <27815400>;
+			hactive = <800>;
+			hfront-porch = <59>;
+			hsync-len = <4>;
+			hback-porch = <46>;
+			vactive = <480>;
+			vfront-porch = <7>;
+			vsync-len = <2>;
+			vback-porch = <21>;
+			hsync-active = <0>;
+			vsync-active = <0>;
+			de-active = <1>;
+			pixelclk-active = <0>;
+		};
+	};
 };
 
 &i2c13 {
 	#address-cells = <1>;
 	#size-cells = <0>;
-	clock-frequency = <100000>;
+	clock-frequency = <400000>;
 	status = "okay";
 
 	rpi_panel_reg: regulator@45 {
 		compatible = "raspberrypi,7inch-touchscreen-panel-regulator";
 		reg = <0x45>;
+		vin-supply = <&pcie1_3v3>;
+		gpio-controller;
+		#gpio-cells = <2>;
 	};
 
 	ft5406_ts: touchscreen@38 {
 		compatible = "edt,edt-ft5406";
 		reg = <0x38>;
-		interrupts-extended = <&tlmm 1 2>;
-		reset-gpios = <&tlmm 0 1>;
+		vcc-supply = <&rpi_panel_reg>;
+		reset-gpios = <&rpi_panel_reg 1 GPIO_ACTIVE_LOW>;
+		panel = <&rpi_7inch_panel>;
+		touchscreen-size-x = <800>;
+		touchscreen-size-y = <480>;
+		touchscreen-x-mm = <154>;
+		touchscreen-y-mm = <86>;
+		touchscreen-fuzz-x = <2>;
+		touchscreen-fuzz-y = <2>;
+		touchscreen-inverted-x;
+		touchscreen-inverted-y;
 	};
 };
 
-&mdss_dsi {
-	#address-cells = <1>;
-	#size-cells = <0>;
-
-	panel@0 {
-		compatible = "ilitek,ili9881c";
-		reg = <0>;
-		reset-gpios = <&tlmm 43 1>;
-
-		port {
-			rpi_panel_in: endpoint {
-				remote-endpoint = <&mdss_dsi0_out>;
-			};
-		};
-	};
-};
-
-&mdss_dsi0_out {
-	remote-endpoint = <&rpi_panel_in>;
-	data-lanes = <0 1>;
+&lt9611 {
+	faiot,fallback-panel = <&rpi_7inch_panel>;
+	faiot,fallback-dsi-lanes = <1>;
 };

@@ -127,24 +127,31 @@ __drm_fb_helper_restore_fbdev_mode_unlocked(struct drm_fb_helper *fb_helper,
 		return 0;
 
 	mutex_lock(&fb_helper->lock);
-	if (force) {
-		/*
-		 * Yes this is the _locked version which expects the master lock
-		 * to be held. But for forced restores we're intentionally
-		 * racing here, see drm_fb_helper_set_par().
-		 */
-		ret = drm_client_modeset_commit_locked(&fb_helper->client);
-	} else {
-		ret = drm_client_modeset_commit(&fb_helper->client);
-	}
-
-	do_delayed = fb_helper->delayed_hotplug;
-	if (do_delayed)
+	do_delayed = !force && fb_helper->delayed_hotplug;
+	if (do_delayed) {
 		fb_helper->delayed_hotplug = false;
-	mutex_unlock(&fb_helper->lock);
+		mutex_unlock(&fb_helper->lock);
+		ret = drm_fb_helper_hotplug_event(fb_helper);
+	} else {
+		if (force) {
+			/*
+			 * Yes this is the _locked version which expects the master lock
+			 * to be held. But for forced restores we're intentionally
+			 * racing here, see drm_fb_helper_set_par().
+			 */
+			ret = drm_client_modeset_commit_locked(&fb_helper->client);
+		} else {
+			ret = drm_client_modeset_commit(&fb_helper->client);
+		}
 
-	if (do_delayed)
-		drm_fb_helper_hotplug_event(fb_helper);
+		do_delayed = fb_helper->delayed_hotplug;
+		if (do_delayed)
+			fb_helper->delayed_hotplug = false;
+		mutex_unlock(&fb_helper->lock);
+
+		if (do_delayed)
+			drm_fb_helper_hotplug_event(fb_helper);
+	}
 
 	if (fb_helper->funcs->fb_restore)
 		fb_helper->funcs->fb_restore(fb_helper);
@@ -1505,6 +1512,36 @@ static int drm_fb_helper_find_sizes(struct drm_fb_helper *fb_helper,
 
 	if (ret)
 		return ret;
+
+	/*
+	 * Reserve enough backing fbdev surface room for hot-pluggable HDMI/DP
+	 * monitors (up to 4K UHD) even when booting on a smaller local fallback
+	 * DSI panel (e.g. 800x480), while keeping sizes->fb_width/fb_height at
+	 * the currently active panel's visible console dimensions.
+	 */
+	{
+		struct drm_connector_list_iter conn_iter;
+		struct drm_connector *conn;
+		bool has_ext_sink = false;
+
+		drm_connector_list_iter_begin(dev, &conn_iter);
+		drm_for_each_connector_iter(conn, &conn_iter) {
+			if (conn->connector_type == DRM_MODE_CONNECTOR_HDMIA ||
+			    conn->connector_type == DRM_MODE_CONNECTOR_HDMIB ||
+			    conn->connector_type == DRM_MODE_CONNECTOR_DisplayPort) {
+				has_ext_sink = true;
+				break;
+			}
+		}
+		drm_connector_list_iter_end(&conn_iter);
+
+		if (has_ext_sink) {
+			sizes->surface_width = max_t(u32, sizes->surface_width,
+						     min_t(u32, 3840U, config->max_width));
+			sizes->surface_height = max_t(u32, sizes->surface_height,
+						      min_t(u32, 2160U, config->max_height));
+		}
+	}
 
 	/* Handle our overallocation */
 	sizes->surface_height *= drm_fbdev_overalloc;

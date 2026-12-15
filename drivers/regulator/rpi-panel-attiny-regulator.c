@@ -7,6 +7,7 @@
 
 #include <linux/backlight.h>
 #include <linux/cleanup.h>
+#include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/gpio/driver.h>
 #include <linux/i2c.h>
@@ -14,7 +15,9 @@
 #include <linux/interrupt.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/regmap.h>
+#include <linux/regulator/consumer.h>
 #include <linux/regulator/driver.h>
 #include <linux/regulator/machine.h>
 #include <linux/regulator/of_regulator.h>
@@ -66,6 +69,9 @@ struct attiny_lcd {
 	/* lock to serialise overall accesses to the Atmel */
 	struct mutex	lock;
 	struct regmap	*regmap;
+	bool powered;
+	bool has_backlight;
+	bool is_v2;
 	bool gpio_states[NUM_GPIO];
 	u8 port_states[3];
 
@@ -94,8 +100,16 @@ static u8 attiny_get_port_state(struct attiny_lcd *state, int reg)
 static int attiny_lcd_power_enable(struct regulator_dev *rdev)
 {
 	struct attiny_lcd *state = rdev_get_drvdata(rdev);
+	u8 portc = PC_LED_EN;
 
 	guard(mutex)(&state->lock);
+
+	/*
+	 * Trigger firmware power-on sequencing on both official ATTiny88 and
+	 * V2-compatible (0xc3 / CL8206V + ICN6211) RPi 7-inch DSI controllers.
+	 */
+	regmap_write(state->regmap, REG_POWERON, 1);
+	usleep_range(20000, 30000);
 
 	/* Ensure bridge, and tp stay in reset */
 	attiny_set_port_state(state, REG_PORTC, 0);
@@ -111,10 +125,22 @@ static int attiny_lcd_power_enable(struct regulator_dev *rdev)
 	/* Main regulator on, and power to the panel (LCD_VCC_N) */
 	attiny_set_port_state(state, REG_PORTB, PB_LCD_MAIN);
 	usleep_range(5000, 10000);
-	/* Bring controllers out of reset */
-	attiny_set_port_state(state, REG_PORTC, PC_LED_EN);
+	/* Bring controllers out of reset while preserving prior GPIO states */
+	if (state->gpio_states[RST_BRIDGE_N])
+		portc |= mappings[RST_BRIDGE_N].mask;
+	if (state->gpio_states[RST_TP_N])
+		portc |= mappings[RST_TP_N].mask;
+	attiny_set_port_state(state, REG_PORTC, portc);
+	if (!state->has_backlight)
+		regmap_write(state->regmap, REG_PWM, 0xff);
+	state->powered = true;
 
-	msleep(80);
+	/*
+	 * V2.0 (0xc3 / CL8206V + ICN6211) lights the physical LED boost
+	 * immediately on REG_POWERON=1; avoid holding the panel in pre-video
+	 * BIST color-cycling longer than rail settle requires.
+	 */
+	msleep(state->is_v2 ? 20 : 80);
 
 	return 0;
 }
@@ -125,6 +151,7 @@ static int attiny_lcd_power_disable(struct regulator_dev *rdev)
 
 	guard(mutex)(&state->lock);
 
+	state->powered = false;
 	regmap_write(rdev->regmap, REG_PWM, 0);
 	usleep_range(5000, 10000);
 
@@ -133,6 +160,8 @@ static int attiny_lcd_power_disable(struct regulator_dev *rdev)
 	attiny_set_port_state(state, REG_PORTB, PB_LCD_VCC_N);
 	usleep_range(5000, 10000);
 	attiny_set_port_state(state, REG_PORTC, 0);
+	usleep_range(5000, 10000);
+	regmap_write(rdev->regmap, REG_POWERON, 0);
 	msleep(30);
 
 	return 0;
@@ -183,6 +212,7 @@ static int attiny_update_status(struct backlight_device *bl)
 	struct attiny_lcd *state = bl_get_data(bl);
 	struct regmap *regmap = state->regmap;
 	int brightness = backlight_get_brightness(bl);
+	u8 portc, want_portc;
 	int ret, i;
 
 	guard(mutex)(&state->lock);
@@ -191,6 +221,19 @@ static int attiny_update_status(struct backlight_device *bl)
 		ret = regmap_write(regmap, REG_PWM, brightness);
 		if (!ret)
 			break;
+	}
+
+	/*
+	 * Third-party V2.0 (CL8206V + ICN6211) compatible controllers ignore
+	 * REG_PWM duty-cycle writes; synchronize PC_LED_EN in REG_PORTC on
+	 * blank/unblank transitions while the panel regulator is active.
+	 */
+	if (!ret && state->powered) {
+		portc = attiny_get_port_state(state, REG_PORTC);
+		want_portc = brightness > 0 ? (portc | PC_LED_EN) :
+					      (portc & ~PC_LED_EN);
+		if (want_portc != portc)
+			attiny_set_port_state(state, REG_PORTC, want_portc);
 	}
 
 	return ret;
@@ -212,6 +255,7 @@ static int attiny_gpio_set(struct gpio_chip *gc, unsigned int off, int val)
 
 	guard(mutex)(&state->lock);
 
+	state->gpio_states[off] = !!val;
 	last_val = attiny_get_port_state(state, mappings[off].reg);
 	if (val)
 		last_val |= mappings[off].mask;
@@ -221,16 +265,20 @@ static int attiny_gpio_set(struct gpio_chip *gc, unsigned int off, int val)
 	attiny_set_port_state(state, mappings[off].reg, last_val);
 
 	if (off == RST_BRIDGE_N && val) {
-		usleep_range(5000, 8000);
-		regmap_write(state->regmap, REG_ADDR_H, 0x04);
-		usleep_range(5000, 8000);
-		regmap_write(state->regmap, REG_ADDR_L, 0x7c);
-		usleep_range(5000, 8000);
-		regmap_write(state->regmap, REG_WRITE_DATA_H, 0x00);
-		usleep_range(5000, 8000);
-		regmap_write(state->regmap, REG_WRITE_DATA_L, 0x00);
+		if (!state->is_v2) {
+			usleep_range(5000, 8000);
+			regmap_write(state->regmap, REG_ADDR_H, 0x04);
+			usleep_range(5000, 8000);
+			regmap_write(state->regmap, REG_ADDR_L, 0x7c);
+			usleep_range(5000, 8000);
+			regmap_write(state->regmap, REG_WRITE_DATA_H, 0x00);
+			usleep_range(5000, 8000);
+			regmap_write(state->regmap, REG_WRITE_DATA_L, 0x00);
 
-		msleep(100);
+			msleep(100);
+		} else {
+			usleep_range(10000, 15000);
+		}
 	}
 
 	return 0;
@@ -269,6 +317,32 @@ static int attiny_i2c_read(struct i2c_client *client, u8 reg, unsigned int *buf)
 	return 0;
 }
 
+static bool attiny_has_backlight_consumer(struct device_node *np)
+{
+	struct device_node *node;
+
+	if (!np)
+		return true;
+
+	for_each_node_with_property(node, "backlight") {
+		struct device_node *bl_np;
+		bool match;
+
+		if (!of_device_is_available(node))
+			continue;
+
+		bl_np = of_parse_phandle(node, "backlight", 0);
+		match = (bl_np == np);
+		of_node_put(bl_np);
+		if (match) {
+			of_node_put(node);
+			return true;
+		}
+	}
+
+	return false;
+}
+
 /*
  * I2C driver interface functions
  */
@@ -280,8 +354,13 @@ static int attiny_i2c_probe(struct i2c_client *i2c)
 	struct regulator_dev *rdev;
 	struct attiny_lcd *state;
 	struct regmap *regmap;
-	unsigned int data;
-	int ret;
+	unsigned int data = 0;
+	int ret, attempt;
+
+	ret = devm_regulator_get_enable_optional(&i2c->dev, "vin");
+	if (ret < 0 && ret != -ENODEV)
+		return dev_err_probe(&i2c->dev, ret,
+				     "Failed to enable vin-supply\n");
 
 	state = devm_kzalloc(&i2c->dev, sizeof(*state), GFP_KERNEL);
 	if (!state)
@@ -301,7 +380,25 @@ static int attiny_i2c_probe(struct i2c_client *i2c)
 		return ret;
 	}
 
-	ret = attiny_i2c_read(i2c, REG_ID, &data);
+	/*
+	 * Allow up to ~60 ms after board peripheral 3.3V (vin-supply) powers on
+	 * for the panel MCU (ATTiny88 / V2.0 CL8206V) to finish cold boot.
+	 */
+	for (attempt = 0; attempt < 4; attempt++) {
+		if (attempt > 0)
+			msleep(15);
+		ret = attiny_i2c_read(i2c, REG_ID, &data);
+		if (ret < 0 || (data != 0xde && data != 0xc3)) {
+			int smbus_ret = i2c_smbus_read_byte_data(i2c, REG_ID);
+
+			if (smbus_ret >= 0) {
+				data = smbus_ret;
+				ret = 0;
+			}
+		}
+		if (ret == 0 && (data == 0xde || data == 0xc3))
+			break;
+	}
 	if (ret < 0) {
 		dev_err(&i2c->dev, "Failed to read REG_ID reg: %d\n", ret);
 		return ret;
@@ -309,7 +406,10 @@ static int attiny_i2c_probe(struct i2c_client *i2c)
 
 	switch (data) {
 	case 0xde: /* ver 1 */
+		state->is_v2 = false;
+		break;
 	case 0xc3: /* ver 2 */
+		state->is_v2 = true;
 		break;
 	default:
 		dev_err(&i2c->dev, "Unknown Atmel firmware revision: 0x%02x\n", data);
@@ -332,18 +432,21 @@ static int attiny_i2c_probe(struct i2c_client *i2c)
 		return PTR_ERR(rdev);
 	}
 
-	props.type = BACKLIGHT_RAW;
-	props.max_brightness = 0xff;
-
 	state->regmap = regmap;
+	state->has_backlight = attiny_has_backlight_consumer(i2c->dev.of_node);
 
-	bl = devm_backlight_device_register(&i2c->dev, dev_name(&i2c->dev),
-					    &i2c->dev, state, &attiny_bl,
-					    &props);
-	if (IS_ERR(bl))
-		return PTR_ERR(bl);
+	if (state->has_backlight) {
+		props.type = BACKLIGHT_RAW;
+		props.max_brightness = 0xff;
 
-	bl->props.brightness = 0xff;
+		bl = devm_backlight_device_register(&i2c->dev, dev_name(&i2c->dev),
+						    &i2c->dev, state, &attiny_bl,
+						    &props);
+		if (IS_ERR(bl))
+			return PTR_ERR(bl);
+
+		bl->props.brightness = 0xff;
+	}
 
 	state->gc.parent = &i2c->dev;
 	state->gc.label = i2c->name;
@@ -371,13 +474,22 @@ MODULE_DEVICE_TABLE(of, attiny_dt_ids);
 static struct i2c_driver attiny_regulator_driver = {
 	.driver = {
 		.name = "rpi_touchscreen_attiny",
-		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 		.of_match_table = attiny_dt_ids,
 	},
 	.probe = attiny_i2c_probe,
 };
 
-module_i2c_driver(attiny_regulator_driver);
+static int __init attiny_regulator_init(void)
+{
+	return i2c_add_driver(&attiny_regulator_driver);
+}
+subsys_initcall(attiny_regulator_init);
+
+static void __exit attiny_regulator_exit(void)
+{
+	i2c_del_driver(&attiny_regulator_driver);
+}
+module_exit(attiny_regulator_exit);
 
 MODULE_AUTHOR("Marek Vasut <marex@denx.de>");
 MODULE_DESCRIPTION("Regulator device driver for Raspberry Pi 7-inch touchscreen");
