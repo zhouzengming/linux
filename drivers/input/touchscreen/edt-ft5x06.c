@@ -14,6 +14,7 @@
  *    http://www.glyn.com/Products/Displays
  */
 
+#include <linux/cleanup.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
@@ -25,14 +26,17 @@
 #include <linux/irq.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/property.h>
 #include <linux/ratelimit.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
-
 #include <linux/unaligned.h>
+#include <linux/workqueue.h>
+
+#include <drm/drm_panel.h>
 
 #define WORK_REGISTER_THRESHOLD		0x00
 #define WORK_REGISTER_REPORT_RATE	0x08
@@ -76,6 +80,8 @@
 
 #define EDT_DEFAULT_NUM_X		1024
 #define EDT_DEFAULT_NUM_Y		1024
+#define EDT_MAX_POINTS			10
+#define EDT_RELEASE_POLLS		5 /* 5 * 4ms = 20ms lift-off anti-chatter */
 
 #define M06_REG_CMD(factory) ((factory) ? 0xf3 : 0xfc)
 #define M06_REG_ADDR(factory, addr) ((factory) ? (addr) & 0x7f : (addr) & 0x3f)
@@ -146,6 +152,15 @@ struct edt_ft5x06_ts_data {
 	enum edt_ver version;
 	unsigned int crc_errors;
 	unsigned int header_errors;
+	unsigned long known_ids;
+	u8 release_cnt[EDT_MAX_POINTS];
+
+	bool powered;
+	bool suspended;
+	bool irq_disabled;
+	bool is_panel_follower;
+	struct drm_panel_follower panel_follower;
+	struct work_struct resume_work;
 };
 
 struct edt_i2c_chip_data {
@@ -295,6 +310,17 @@ static const struct regmap_config edt_M06_i2c_regmap_config = {
 	.write = edt_M06_i2c_write,
 };
 
+static void edt_ft5x06_report_pos(struct edt_ft5x06_ts_data *tsdata,
+				  unsigned int x, unsigned int y)
+{
+	if (tsdata->prop.max_x && x > tsdata->prop.max_x)
+		x = tsdata->prop.max_x;
+	if (tsdata->prop.max_y && y > tsdata->prop.max_y)
+		y = tsdata->prop.max_y;
+
+	touchscreen_report_pos(tsdata->input, &tsdata->prop, x, y, true);
+}
+
 static irqreturn_t edt_ft5x06_ts_isr(int irq, void *dev_id)
 {
 	struct edt_ft5x06_ts_data *tsdata = dev_id;
@@ -303,13 +329,20 @@ static irqreturn_t edt_ft5x06_ts_isr(int irq, void *dev_id)
 	int i, type, x, y, id;
 	int error;
 
+	if (READ_ONCE(tsdata->suspended))
+		return IRQ_HANDLED;
+
+	guard(mutex)(&tsdata->mutex);
+	if (tsdata->suspended || !tsdata->powered)
+		return IRQ_HANDLED;
+
 	memset(rdbuf, 0, sizeof(rdbuf));
 	error = regmap_bulk_read(tsdata->regmap, tsdata->tdata_cmd, rdbuf,
 				 tsdata->tdata_len);
 	if (error) {
 		dev_err_ratelimited(dev, "Unable to fetch data, error: %d\n",
 				    error);
-		goto out;
+		return IRQ_HANDLED;
 	}
 
 	for (i = 0; i < tsdata->max_support_points; i++) {
@@ -337,15 +370,135 @@ static irqreturn_t edt_ft5x06_ts_isr(int irq, void *dev_id)
 		input_mt_slot(tsdata->input, id);
 		if (input_mt_report_slot_state(tsdata->input, MT_TOOL_FINGER,
 					       type != TOUCH_EVENT_UP))
-			touchscreen_report_pos(tsdata->input, &tsdata->prop,
-					       x, y, true);
+			edt_ft5x06_report_pos(tsdata, x, y);
 	}
 
 	input_mt_report_pointer_emulation(tsdata->input, true);
 	input_sync(tsdata->input);
 
-out:
 	return IRQ_HANDLED;
+}
+
+static void edt_ft5x06_ts_poll(struct input_dev *input)
+{
+	struct edt_ft5x06_ts_data *tsdata = input_get_drvdata(input);
+	struct device *dev = &tsdata->client->dev;
+	unsigned long modified_ids = 0;
+	unsigned long missing_ids, released_ids = 0;
+	unsigned int td_status = 0;
+	int i, type, x, y, id, num_points;
+	u8 rdbuf[63];
+	u8 *points_buf;
+	int error;
+
+	if (tsdata->version == EDT_M06) {
+		edt_ft5x06_ts_isr(0, tsdata);
+		return;
+	}
+
+	if (READ_ONCE(tsdata->suspended))
+		return;
+
+	guard(mutex)(&tsdata->mutex);
+	if (tsdata->suspended || !tsdata->powered)
+		return;
+
+	if (tsdata->known_ids) {
+		/*
+		 * While fingers are active, read TD_STATUS (0x02) and all
+		 * touch slots in one atomic I2C burst to prevent cross-frame
+		 * tearing between status and coordinate registers.
+		 */
+		int bulk_len = 1 + tsdata->max_support_points * tsdata->point_len;
+
+		memset(rdbuf, 0, sizeof(rdbuf));
+		error = regmap_bulk_read(tsdata->regmap, 0x02, rdbuf, bulk_len);
+		if (error) {
+			dev_err_ratelimited(dev, "Unable to poll active touch data: %d\n",
+					    error);
+			return;
+		}
+		td_status = rdbuf[0];
+		points_buf = &rdbuf[1];
+	} else {
+		error = regmap_read(tsdata->regmap, 0x02, &td_status);
+		if (error) {
+			dev_err_ratelimited(dev, "Unable to read touch status: %d\n",
+					    error);
+			return;
+		}
+		points_buf = rdbuf;
+	}
+
+	num_points = td_status & 0x0f;
+	if (num_points > tsdata->max_support_points)
+		return;
+
+	if (num_points == 0 && !tsdata->known_ids)
+		return;
+
+	if (num_points > 0 && !tsdata->known_ids) {
+		memset(rdbuf, 0, sizeof(rdbuf));
+		error = regmap_bulk_read(tsdata->regmap, tsdata->tdata_offset,
+					 rdbuf, num_points * tsdata->point_len);
+		if (error) {
+			dev_err_ratelimited(dev, "Unable to fetch touch data: %d\n",
+					    error);
+			return;
+		}
+	}
+
+	for (i = 0; i < num_points; i++) {
+		u8 *buf = &points_buf[i * tsdata->point_len];
+
+		type = (buf[0] >> 6) & 0x03;
+		id = (buf[2] >> 4) & 0x0f;
+		if (id >= tsdata->max_support_points)
+			continue;
+
+		if (type == TOUCH_EVENT_UP)
+			continue;
+		if (type != TOUCH_EVENT_DOWN && type != TOUCH_EVENT_ON)
+			continue;
+
+		x = get_unaligned_be16(buf) & 0x0fff;
+		y = get_unaligned_be16(buf + 2) & 0x0fff;
+		if (tsdata->version == EV_FT)
+			swap(x, y);
+
+		modified_ids |= BIT(id);
+		input_mt_slot(input, id);
+		if (input_mt_report_slot_state(input, MT_TOOL_FINGER, true))
+			edt_ft5x06_report_pos(tsdata, x, y);
+	}
+
+	/*
+	 * Require EDT_RELEASE_POLLS (5 * 4ms = 20ms) consecutive absent polls
+	 * before reporting finger lift-off, absorbing capacitive threshold
+	 * chatter during finger release without adding any touch-down latency.
+	 */
+	for_each_set_bit(i, &modified_ids, tsdata->max_support_points)
+		tsdata->release_cnt[i] = 0;
+
+	missing_ids = tsdata->known_ids & ~modified_ids;
+	for_each_set_bit(i, &missing_ids, tsdata->max_support_points) {
+		if (++tsdata->release_cnt[i] >= EDT_RELEASE_POLLS) {
+			tsdata->release_cnt[i] = 0;
+			released_ids |= BIT(i);
+		}
+	}
+
+	for_each_set_bit(i, &released_ids, tsdata->max_support_points) {
+		input_mt_slot(input, i);
+		input_mt_report_slot_state(input, MT_TOOL_FINGER, false);
+	}
+	tsdata->known_ids = (tsdata->known_ids | modified_ids) & ~released_ids;
+
+	if (!modified_ids && !released_ids)
+		return;
+
+	input_mt_report_pointer_emulation(input, true);
+	input_sync(input);
 }
 
 struct edt_ft5x06_attribute {
@@ -389,6 +542,9 @@ static ssize_t edt_ft5x06_setting_show(struct device *dev,
 
 	if (tsdata->factory_mode)
 		return -EIO;
+
+	if (tsdata->suspended || !tsdata->powered)
+		return sysfs_emit(buf, "%d\n", *field);
 
 	switch (tsdata->version) {
 	case EDT_M06:
@@ -455,6 +611,11 @@ static ssize_t edt_ft5x06_setting_store(struct device *dev,
 
 	if (val < attr->limit_low || val > attr->limit_high)
 		return -ERANGE;
+
+	if (tsdata->suspended || !tsdata->powered) {
+		*field = val;
+		return count;
+	}
 
 	switch (tsdata->version) {
 	case EDT_M06:
@@ -1109,9 +1270,185 @@ static void edt_ft5x06_disable_regulators(void *arg)
 {
 	struct edt_ft5x06_ts_data *data = arg;
 
+	if (!data->powered)
+		return;
+
+	data->powered = false;
 	regulator_disable(data->vcc);
 	regulator_disable(data->iovcc);
 }
+
+static void edt_ft5x06_release_active_slots(struct edt_ft5x06_ts_data *tsdata)
+{
+	int i;
+
+	if (!tsdata->input || !tsdata->known_ids) {
+		tsdata->known_ids = 0;
+		memset(tsdata->release_cnt, 0, sizeof(tsdata->release_cnt));
+		return;
+	}
+
+	for_each_set_bit(i, &tsdata->known_ids, tsdata->max_support_points) {
+		input_mt_slot(tsdata->input, i);
+		input_mt_report_slot_state(tsdata->input, MT_TOOL_FINGER, false);
+	}
+	tsdata->known_ids = 0;
+	memset(tsdata->release_cnt, 0, sizeof(tsdata->release_cnt));
+	input_mt_report_pointer_emulation(tsdata->input, true);
+	input_sync(tsdata->input);
+}
+
+static int edt_ft5x06_ts_do_suspend(struct edt_ft5x06_ts_data *tsdata)
+{
+	struct device *dev = &tsdata->client->dev;
+	int ret;
+
+	if (tsdata->suspend_mode == EDT_PMODE_NOT_SUPPORTED &&
+	    !tsdata->is_panel_follower)
+		return 0;
+
+	guard(mutex)(&tsdata->mutex);
+
+	WRITE_ONCE(tsdata->suspended, true);
+	edt_ft5x06_release_active_slots(tsdata);
+
+	if (tsdata->powered && tsdata->suspend_mode != EDT_PMODE_NOT_SUPPORTED) {
+		ret = regmap_write(tsdata->regmap, PMOD_REGISTER_OPMODE,
+				   PMOD_REGISTER_HIBERNATE);
+		if (ret && !tsdata->is_panel_follower)
+			dev_warn(dev, "Failed to set hibernate mode\n");
+	}
+
+	if (tsdata->suspend_mode == EDT_PMODE_HIBERNATE &&
+	    !tsdata->is_panel_follower)
+		return 0;
+
+	if (tsdata->client->irq > 0 && !tsdata->irq_disabled) {
+		disable_irq(tsdata->client->irq);
+		tsdata->irq_disabled = true;
+	}
+
+	if (tsdata->reset_gpio) {
+		gpiod_set_value_cansleep(tsdata->reset_gpio, 1);
+		usleep_range(1000, 2000);
+	}
+
+	if (tsdata->powered) {
+		ret = regulator_disable(tsdata->vcc);
+		if (ret)
+			dev_warn(dev, "Failed to disable vcc\n");
+		ret = regulator_disable(tsdata->iovcc);
+		if (ret)
+			dev_warn(dev, "Failed to disable iovcc\n");
+		tsdata->powered = false;
+	}
+
+	return 0;
+}
+
+static int edt_ft5x06_ts_enable_power(struct edt_ft5x06_ts_data *tsdata)
+{
+	struct device *dev = &tsdata->client->dev;
+	int ret;
+
+	if (tsdata->powered)
+		return 0;
+
+	if (tsdata->reset_gpio) {
+		gpiod_set_value_cansleep(tsdata->reset_gpio, 1);
+		usleep_range(5000, 6000);
+	}
+
+	ret = regulator_enable(tsdata->iovcc);
+	if (ret) {
+		dev_err(dev, "Failed to enable iovcc\n");
+		return ret;
+	}
+
+	/* Delay enabling VCC for > 10us (T_ivd) after IOVCC */
+	usleep_range(10, 100);
+
+	ret = regulator_enable(tsdata->vcc);
+	if (ret) {
+		dev_err(dev, "Failed to enable vcc\n");
+		regulator_disable(tsdata->iovcc);
+		return ret;
+	}
+
+	tsdata->powered = true;
+	return 0;
+}
+
+static int edt_ft5x06_ts_finish_resume(struct edt_ft5x06_ts_data *tsdata)
+{
+	int ret = 0;
+
+	if (!tsdata->powered)
+		return 0;
+
+	if (tsdata->suspend_mode == EDT_PMODE_POWEROFF ||
+	    tsdata->is_panel_follower) {
+		if (tsdata->reset_gpio) {
+			usleep_range(1000, 2000);
+			gpiod_set_value_cansleep(tsdata->reset_gpio, 0);
+			msleep(300);
+		}
+		edt_ft5x06_restore_reg_parameters(tsdata);
+		if (tsdata->factory_mode)
+			ret = edt_ft5x06_factory_mode(tsdata);
+	} else if (tsdata->wake_gpio) {
+		gpiod_set_value_cansleep(tsdata->wake_gpio, 0);
+		usleep_range(5000, 6000);
+		gpiod_set_value_cansleep(tsdata->wake_gpio, 1);
+	}
+
+	WRITE_ONCE(tsdata->suspended, false);
+	if (tsdata->client->irq > 0 && tsdata->irq_disabled) {
+		enable_irq(tsdata->client->irq);
+		tsdata->irq_disabled = false;
+	}
+
+	return ret;
+}
+
+static void edt_ft5x06_resume_work(struct work_struct *work)
+{
+	struct edt_ft5x06_ts_data *tsdata =
+		container_of(work, struct edt_ft5x06_ts_data, resume_work);
+
+	guard(mutex)(&tsdata->mutex);
+	edt_ft5x06_ts_finish_resume(tsdata);
+}
+
+static int edt_ft5x06_panel_prepared(struct drm_panel_follower *follower)
+{
+	struct edt_ft5x06_ts_data *tsdata =
+		container_of(follower, struct edt_ft5x06_ts_data, panel_follower);
+	int ret;
+
+	scoped_guard(mutex, &tsdata->mutex) {
+		ret = edt_ft5x06_ts_enable_power(tsdata);
+		if (ret)
+			return ret;
+	}
+
+	schedule_work(&tsdata->resume_work);
+	return 0;
+}
+
+static int edt_ft5x06_panel_unpreparing(struct drm_panel_follower *follower)
+{
+	struct edt_ft5x06_ts_data *tsdata =
+		container_of(follower, struct edt_ft5x06_ts_data, panel_follower);
+
+	cancel_work_sync(&tsdata->resume_work);
+	return edt_ft5x06_ts_do_suspend(tsdata);
+}
+
+static const struct drm_panel_follower_funcs edt_ft5x06_panel_follower_funcs = {
+	.panel_prepared = edt_ft5x06_panel_prepared,
+	.panel_unpreparing = edt_ft5x06_panel_unpreparing,
+};
 
 static int edt_ft5x06_ts_probe(struct i2c_client *client)
 {
@@ -1130,6 +1467,22 @@ static int edt_ft5x06_ts_probe(struct i2c_client *client)
 	if (!tsdata) {
 		dev_err(&client->dev, "failed to allocate driver data.\n");
 		return -ENOMEM;
+	}
+
+	tsdata->is_panel_follower = drm_is_panel_follower(&client->dev);
+	if (tsdata->is_panel_follower) {
+		struct device_node *panel_np;
+		struct drm_panel *panel;
+
+		panel_np = of_parse_phandle(client->dev.of_node, "panel", 0);
+		if (panel_np) {
+			panel = of_drm_find_panel(panel_np);
+			of_node_put(panel_np);
+			if (IS_ERR(panel))
+				return dev_err_probe(&client->dev, PTR_ERR(panel),
+						     "panel not ready\n");
+			drm_panel_put(panel);
+		}
 	}
 
 	tsdata->regmap = regmap_init_i2c(client, &edt_ft5x06_i2c_regmap_config);
@@ -1187,6 +1540,7 @@ static int edt_ft5x06_ts_probe(struct i2c_client *client)
 		regulator_disable(tsdata->iovcc);
 		return error;
 	}
+	tsdata->powered = true;
 
 	error = devm_add_action_or_reset(&client->dev,
 					 edt_ft5x06_disable_regulators,
@@ -1244,6 +1598,7 @@ static int edt_ft5x06_ts_probe(struct i2c_client *client)
 	}
 
 	mutex_init(&tsdata->mutex);
+	INIT_WORK(&tsdata->resume_work, edt_ft5x06_resume_work);
 	tsdata->client = client;
 	tsdata->input = input;
 	tsdata->factory_mode = false;
@@ -1301,6 +1656,19 @@ static int edt_ft5x06_ts_probe(struct i2c_client *client)
 
 	touchscreen_parse_properties(input, true, &tsdata->prop);
 
+	if (!device_property_read_u32(&client->dev, "touchscreen-x-mm", &val) &&
+	    val > 0)
+		input_abs_set_res(input, ABS_MT_POSITION_X,
+				  DIV_ROUND_CLOSEST(input_abs_get_max(input, ABS_MT_POSITION_X) -
+						    input_abs_get_min(input, ABS_MT_POSITION_X) + 1,
+						    val));
+	if (!device_property_read_u32(&client->dev, "touchscreen-y-mm", &val) &&
+	    val > 0)
+		input_abs_set_res(input, ABS_MT_POSITION_Y,
+				  DIV_ROUND_CLOSEST(input_abs_get_max(input, ABS_MT_POSITION_Y) -
+						    input_abs_get_min(input, ABS_MT_POSITION_Y) + 1,
+						    val));
+
 	error = input_mt_init_slots(input, tsdata->max_support_points,
 				    INPUT_MT_DIRECT);
 	if (error) {
@@ -1308,17 +1676,30 @@ static int edt_ft5x06_ts_probe(struct i2c_client *client)
 		return error;
 	}
 
-	irq_flags = irq_get_trigger_type(client->irq);
-	if (irq_flags == IRQF_TRIGGER_NONE)
-		irq_flags = IRQF_TRIGGER_FALLING;
-	irq_flags |= IRQF_ONESHOT;
+	input_set_drvdata(input, tsdata);
 
-	error = devm_request_threaded_irq(&client->dev, client->irq,
-					  NULL, edt_ft5x06_ts_isr, irq_flags,
-					  client->name, tsdata);
-	if (error) {
-		dev_err(&client->dev, "Unable to request touchscreen IRQ.\n");
-		return error;
+	if (client->irq > 0) {
+		irq_flags = irq_get_trigger_type(client->irq);
+		if (irq_flags == IRQF_TRIGGER_NONE)
+			irq_flags = IRQF_TRIGGER_FALLING;
+		irq_flags |= IRQF_ONESHOT;
+
+		error = devm_request_threaded_irq(&client->dev, client->irq,
+						  NULL, edt_ft5x06_ts_isr, irq_flags,
+						  client->name, tsdata);
+		if (error) {
+			dev_err(&client->dev, "Unable to request touchscreen IRQ.\n");
+			return error;
+		}
+	} else {
+		error = input_setup_polling(input, edt_ft5x06_ts_poll);
+		if (error) {
+			dev_err(&client->dev, "Unable to set up touchscreen polling.\n");
+			return error;
+		}
+		input_set_min_poll_interval(input, 4);
+		input_set_max_poll_interval(input, 50);
+		input_set_poll_interval(input, 4);
 	}
 
 	error = input_register_device(input);
@@ -1326,6 +1707,21 @@ static int edt_ft5x06_ts_probe(struct i2c_client *client)
 		return error;
 
 	edt_ft5x06_ts_prepare_debugfs(tsdata);
+
+	if (tsdata->is_panel_follower) {
+		if (device_can_wakeup(&client->dev))
+			device_set_wakeup_capable(&client->dev, false);
+
+		edt_ft5x06_ts_do_suspend(tsdata);
+		tsdata->panel_follower.funcs = &edt_ft5x06_panel_follower_funcs;
+		error = drm_panel_add_follower(&client->dev,
+					       &tsdata->panel_follower);
+		if (error) {
+			edt_ft5x06_ts_teardown_debugfs(tsdata);
+			return dev_err_probe(&client->dev, error,
+					     "failed to register panel follower\n");
+		}
+	}
 
 	dev_dbg(&client->dev,
 		"EDT FT5x06 initialized: IRQ %d, WAKE pin %d, Reset pin %d.\n",
@@ -1340,6 +1736,10 @@ static void edt_ft5x06_ts_remove(struct i2c_client *client)
 {
 	struct edt_ft5x06_ts_data *tsdata = i2c_get_clientdata(client);
 
+	if (tsdata->is_panel_follower) {
+		drm_panel_remove_follower(&tsdata->panel_follower);
+		cancel_work_sync(&tsdata->resume_work);
+	}
 	edt_ft5x06_ts_teardown_debugfs(tsdata);
 }
 
@@ -1347,105 +1747,34 @@ static int edt_ft5x06_ts_suspend(struct device *dev)
 {
 	struct i2c_client *client = to_i2c_client(dev);
 	struct edt_ft5x06_ts_data *tsdata = i2c_get_clientdata(client);
-	struct gpio_desc *reset_gpio = tsdata->reset_gpio;
-	int ret;
 
-	if (device_may_wakeup(dev))
+	if (tsdata->is_panel_follower || device_may_wakeup(dev))
 		return 0;
 
-	if (tsdata->suspend_mode == EDT_PMODE_NOT_SUPPORTED)
-		return 0;
-
-	/* Enter hibernate mode. */
-	ret = regmap_write(tsdata->regmap, PMOD_REGISTER_OPMODE,
-			   PMOD_REGISTER_HIBERNATE);
-	if (ret)
-		dev_warn(dev, "Failed to set hibernate mode\n");
-
-	if (tsdata->suspend_mode == EDT_PMODE_HIBERNATE)
-		return 0;
-
-	/*
-	 * Power-off according the datasheet. Cut the power may leaf the irq
-	 * line in an undefined state depending on the host pull resistor
-	 * settings. Disable the irq to avoid adjusting each host till the
-	 * device is back in a full functional state.
-	 */
-	disable_irq(tsdata->client->irq);
-
-	gpiod_set_value_cansleep(reset_gpio, 1);
-	usleep_range(1000, 2000);
-
-	ret = regulator_disable(tsdata->vcc);
-	if (ret)
-		dev_warn(dev, "Failed to disable vcc\n");
-	ret = regulator_disable(tsdata->iovcc);
-	if (ret)
-		dev_warn(dev, "Failed to disable iovcc\n");
-
-	return 0;
+	return edt_ft5x06_ts_do_suspend(tsdata);
 }
 
 static int edt_ft5x06_ts_resume(struct device *dev)
 {
 	struct i2c_client *client = to_i2c_client(dev);
 	struct edt_ft5x06_ts_data *tsdata = i2c_get_clientdata(client);
-	int ret = 0;
+	int ret;
 
-	if (device_may_wakeup(dev))
+	if (tsdata->is_panel_follower || device_may_wakeup(dev))
 		return 0;
 
 	if (tsdata->suspend_mode == EDT_PMODE_NOT_SUPPORTED)
 		return 0;
 
+	guard(mutex)(&tsdata->mutex);
+
 	if (tsdata->suspend_mode == EDT_PMODE_POWEROFF) {
-		struct gpio_desc *reset_gpio = tsdata->reset_gpio;
-
-		/*
-		 * We can't check if the regulator is a dummy or a real
-		 * regulator. So we need to specify the 5ms reset time (T_rst)
-		 * here instead of the 100us T_rtp time. We also need to wait
-		 * 300ms in case it was a real supply and the power was cutted
-		 * of. Toggle the reset pin is also a way to exit the hibernate
-		 * mode.
-		 */
-		gpiod_set_value_cansleep(reset_gpio, 1);
-		usleep_range(5000, 6000);
-
-		ret = regulator_enable(tsdata->iovcc);
-		if (ret) {
-			dev_err(dev, "Failed to enable iovcc\n");
+		ret = edt_ft5x06_ts_enable_power(tsdata);
+		if (ret)
 			return ret;
-		}
-
-		/* Delay enabling VCC for > 10us (T_ivd) after IOVCC */
-		usleep_range(10, 100);
-
-		ret = regulator_enable(tsdata->vcc);
-		if (ret) {
-			dev_err(dev, "Failed to enable vcc\n");
-			regulator_disable(tsdata->iovcc);
-			return ret;
-		}
-
-		usleep_range(1000, 2000);
-		gpiod_set_value_cansleep(reset_gpio, 0);
-		msleep(300);
-
-		edt_ft5x06_restore_reg_parameters(tsdata);
-		enable_irq(tsdata->client->irq);
-
-		if (tsdata->factory_mode)
-			ret = edt_ft5x06_factory_mode(tsdata);
-	} else {
-		struct gpio_desc *wake_gpio = tsdata->wake_gpio;
-
-		gpiod_set_value_cansleep(wake_gpio, 0);
-		usleep_range(5000, 6000);
-		gpiod_set_value_cansleep(wake_gpio, 1);
 	}
 
-	return ret;
+	return edt_ft5x06_ts_finish_resume(tsdata);
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(edt_ft5x06_ts_pm_ops,
