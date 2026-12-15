@@ -7,10 +7,12 @@
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/iopoll.h>
+#include <linux/mutex.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
 #include <linux/regulator/consumer.h>
 #include <linux/reset.h>
+#include <linux/workqueue.h>
 
 #define EXYNOS_USB_PHY_HS_PHY_CTRL_RST	(0x0)
 #define USB_PHY_RST_MASK		GENMASK(1, 0)
@@ -49,6 +51,7 @@
 #define SLEEPM				BIT(0)
 #define OPMODE_MASK			GENMASK(4, 3)
 #define OPMODE_NONDRIVING		BIT(3)
+#define TERMSEL				BIT(5)
 
 #define QCOM_USB_PHY_UTMI_CTRL5		(0x50)
 #define POR				BIT(1)
@@ -152,14 +155,18 @@ static const char * const eusb2_hsphy_vreg_names[] = {
 };
 
 #define EUSB2_NUM_VREGS		ARRAY_SIZE(eusb2_hsphy_vreg_names)
+#define EUSB2_BC12_GUARD_POLL_MS	150
+#define EUSB2_BC12_GUARD_POLL_COUNT	25
 
 struct snps_eusb2_phy_drvdata {
 	int (*phy_init)(struct phy *p);
 	const char * const *clk_names;
 	int num_clks;
+	bool has_qcom_utmi_override;
 };
 
 struct snps_eusb2_hsphy {
+	struct device *dev;
 	struct phy *phy;
 	void __iomem *base;
 
@@ -169,21 +176,17 @@ struct snps_eusb2_hsphy {
 
 	struct regulator_bulk_data vregs[EUSB2_NUM_VREGS];
 
+	bool phy_initialized;
 	enum phy_mode mode;
 
 	struct phy *repeater;
 
 	const struct snps_eusb2_phy_drvdata *data;
+
+	struct mutex lock;
+	struct delayed_work override_work;
+	unsigned int override_polls_left;
 };
-
-static int snps_eusb2_hsphy_set_mode(struct phy *p, enum phy_mode mode, int submode)
-{
-	struct snps_eusb2_hsphy *phy = phy_get_drvdata(p);
-
-	phy->mode = mode;
-
-	return phy_set_mode_ext(phy->repeater, mode, submode);
-}
 
 static void snps_eusb2_hsphy_write_mask(void __iomem *base, u32 offset,
 					u32 mask, u32 val)
@@ -197,6 +200,96 @@ static void snps_eusb2_hsphy_write_mask(void __iomem *base, u32 offset,
 
 	/* Ensure above write is completed */
 	readl_relaxed(base + offset);
+}
+
+static bool qcom_eusb2_release_utmi_override_locked(struct snps_eusb2_hsphy *phy)
+{
+	u32 cfg0, ctrl0, ctrl2;
+
+	if (!phy->phy_initialized || !phy->data->has_qcom_utmi_override)
+		return false;
+
+	cfg0 = readl_relaxed(phy->base + QCOM_USB_PHY_CFG0) & 0xff;
+	ctrl0 = readl_relaxed(phy->base + QCOM_USB_PHY_UTMI_CTRL0) & 0xff;
+	ctrl2 = readl_relaxed(phy->base + QCOM_USB_PHY_HS_PHY_CTRL2) & 0xff;
+
+	if (!(cfg0 & (DATAPATH_CTRL_OVERRIDE_EN | CMN_CTRL_OVERRIDE_EN)) &&
+	    !(ctrl0 & (OPMODE_MASK | TERMSEL)) &&
+	    (ctrl0 & SLEEPM) &&
+	    !(ctrl2 & USB2_SUSPEND_N_SEL))
+		return false;
+
+	/*
+	 * On Qualcomm platforms where ADSP charger_pd runs BC1.2/APSD charger
+	 * detection on the primary eUSB2 PHY (e.g. SM8550/QCS8550), firmware
+	 * can assert DATAPATH_CTRL_OVERRIDE_EN, OPMODE_NONDRIVING, and
+	 * USB2_SUSPEND_N_SEL after ADSP boot or Type-C attach/role-switch,
+	 * blocking UTMI traffic during initial device or xHCI host enumeration.
+	 */
+	snps_eusb2_hsphy_write_mask(phy->base, QCOM_USB_PHY_UTMI_CTRL0,
+				    OPMODE_MASK | TERMSEL | SLEEPM, SLEEPM);
+	snps_eusb2_hsphy_write_mask(phy->base, QCOM_USB_PHY_HS_PHY_CTRL2,
+				    USB2_SUSPEND_N_SEL | USB2_SUSPEND_N,
+				    USB2_SUSPEND_N);
+	snps_eusb2_hsphy_write_mask(phy->base, QCOM_USB_PHY_CFG0,
+				    DATAPATH_CTRL_OVERRIDE_EN |
+				    CMN_CTRL_OVERRIDE_EN, 0);
+
+	dev_info_ratelimited(phy->dev,
+			     "released external BC1.2 UTMI override (cfg0=0x%02x ctrl0=0x%02x ctrl2=0x%02x)\n",
+			     cfg0, ctrl0, ctrl2);
+	return true;
+}
+
+static void qcom_eusb2_arm_bc12_guard_locked(struct snps_eusb2_hsphy *phy)
+{
+	if (!phy->phy_initialized || !phy->data->has_qcom_utmi_override)
+		return;
+
+	qcom_eusb2_release_utmi_override_locked(phy);
+	phy->override_polls_left = EUSB2_BC12_GUARD_POLL_COUNT;
+	mod_delayed_work(system_dfl_wq, &phy->override_work,
+			 msecs_to_jiffies(EUSB2_BC12_GUARD_POLL_MS));
+}
+
+static void qcom_eusb2_override_work(struct work_struct *work)
+{
+	struct snps_eusb2_hsphy *phy = container_of(work,
+						    struct snps_eusb2_hsphy,
+						    override_work.work);
+
+	mutex_lock(&phy->lock);
+	if (!phy->phy_initialized || !phy->override_polls_left) {
+		phy->override_polls_left = 0;
+		mutex_unlock(&phy->lock);
+		return;
+	}
+
+	qcom_eusb2_release_utmi_override_locked(phy);
+	phy->override_polls_left--;
+	if (phy->override_polls_left)
+		mod_delayed_work(system_dfl_wq, &phy->override_work,
+				 msecs_to_jiffies(EUSB2_BC12_GUARD_POLL_MS));
+	mutex_unlock(&phy->lock);
+}
+
+static int snps_eusb2_hsphy_set_mode(struct phy *p, enum phy_mode mode, int submode)
+{
+	struct snps_eusb2_hsphy *phy = phy_get_drvdata(p);
+	int ret;
+
+	ret = phy_set_mode_ext(phy->repeater, mode, submode);
+	if (ret)
+		return ret;
+
+	mutex_lock(&phy->lock);
+	phy->mode = mode;
+	if (phy->phy_initialized && phy->data->has_qcom_utmi_override &&
+	    (mode == PHY_MODE_USB_DEVICE || mode == PHY_MODE_USB_HOST))
+		qcom_eusb2_arm_bc12_guard_locked(phy);
+	mutex_unlock(&phy->lock);
+
+	return 0;
 }
 
 static void qcom_eusb2_default_parameters(struct snps_eusb2_hsphy *phy)
@@ -423,7 +516,8 @@ static int qcom_snps_eusb2_hsphy_init(struct phy *p)
 				    USB2_SUSPEND_N_SEL | USB2_SUSPEND_N,
 				    USB2_SUSPEND_N_SEL | USB2_SUSPEND_N);
 
-	snps_eusb2_hsphy_write_mask(phy->base, QCOM_USB_PHY_UTMI_CTRL0, SLEEPM, SLEEPM);
+	snps_eusb2_hsphy_write_mask(phy->base, QCOM_USB_PHY_UTMI_CTRL0,
+				    OPMODE_MASK | TERMSEL | SLEEPM, SLEEPM);
 
 	snps_eusb2_hsphy_write_mask(phy->base, QCOM_USB_PHY_HS_PHY_CTRL_COMMON0,
 				    SIDDQ_SEL, SIDDQ_SEL);
@@ -437,6 +531,7 @@ static int qcom_snps_eusb2_hsphy_init(struct phy *p)
 				    USB2_SUSPEND_N_SEL, 0);
 
 	snps_eusb2_hsphy_write_mask(phy->base, QCOM_USB_PHY_CFG0,
+				    DATAPATH_CTRL_OVERRIDE_EN |
 				    CMN_CTRL_OVERRIDE_EN, 0);
 
 	return 0;
@@ -447,9 +542,10 @@ static const char * const qcom_eusb2_hsphy_clock_names[] = {
 };
 
 static const struct snps_eusb2_phy_drvdata sm8550_snps_eusb2_phy = {
-	.phy_init	= qcom_snps_eusb2_hsphy_init,
-	.clk_names      = qcom_eusb2_hsphy_clock_names,
-	.num_clks       = ARRAY_SIZE(qcom_eusb2_hsphy_clock_names),
+	.phy_init		= qcom_snps_eusb2_hsphy_init,
+	.clk_names		= qcom_eusb2_hsphy_clock_names,
+	.num_clks		= ARRAY_SIZE(qcom_eusb2_hsphy_clock_names),
+	.has_qcom_utmi_override	= true,
 };
 
 static int snps_eusb2_hsphy_init(struct phy *p)
@@ -487,9 +583,17 @@ static int snps_eusb2_hsphy_init(struct phy *p)
 		goto disable_clks;
 	}
 
+	mutex_lock(&phy->lock);
 	ret = phy->data->phy_init(p);
-	if (ret)
+	if (ret) {
+		mutex_unlock(&phy->lock);
 		goto disable_clks;
+	}
+
+	phy->phy_initialized = true;
+	if (phy->data->has_qcom_utmi_override)
+		qcom_eusb2_arm_bc12_guard_locked(phy);
+	mutex_unlock(&phy->lock);
 
 	return 0;
 
@@ -507,6 +611,13 @@ static int snps_eusb2_hsphy_exit(struct phy *p)
 {
 	struct snps_eusb2_hsphy *phy = phy_get_drvdata(p);
 
+	mutex_lock(&phy->lock);
+	phy->override_polls_left = 0;
+	phy->phy_initialized = false;
+	mutex_unlock(&phy->lock);
+
+	cancel_delayed_work_sync(&phy->override_work);
+
 	clk_bulk_disable_unprepare(phy->data->num_clks, phy->clks);
 
 	regulator_bulk_disable(ARRAY_SIZE(phy->vregs), phy->vregs);
@@ -523,6 +634,33 @@ static const struct phy_ops snps_eusb2_hsphy_ops = {
 	.owner		= THIS_MODULE,
 };
 
+static void snps_eusb2_hsphy_cancel_work(void *data)
+{
+	struct snps_eusb2_hsphy *phy = data;
+
+	mutex_lock(&phy->lock);
+	phy->override_polls_left = 0;
+	mutex_unlock(&phy->lock);
+	cancel_delayed_work_sync(&phy->override_work);
+}
+
+static int snps_eusb2_hsphy_resume(struct device *dev)
+{
+	struct snps_eusb2_hsphy *phy = dev_get_drvdata(dev);
+
+	mutex_lock(&phy->lock);
+	if (phy->phy_initialized && phy->data->has_qcom_utmi_override &&
+	    (phy->mode == PHY_MODE_USB_DEVICE ||
+	     phy->mode == PHY_MODE_USB_HOST))
+		qcom_eusb2_arm_bc12_guard_locked(phy);
+	mutex_unlock(&phy->lock);
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(snps_eusb2_hsphy_pm_ops, NULL,
+				snps_eusb2_hsphy_resume);
+
 static int snps_eusb2_hsphy_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -536,6 +674,14 @@ static int snps_eusb2_hsphy_probe(struct platform_device *pdev)
 	phy = devm_kzalloc(dev, sizeof(*phy), GFP_KERNEL);
 	if (!phy)
 		return -ENOMEM;
+
+	phy->dev = dev;
+	mutex_init(&phy->lock);
+	INIT_DELAYED_WORK(&phy->override_work, qcom_eusb2_override_work);
+
+	ret = devm_add_action_or_reset(dev, snps_eusb2_hsphy_cancel_work, phy);
+	if (ret)
+		return ret;
 
 	phy->data = device_get_match_data(dev);
 	if (!phy->data)
@@ -592,9 +738,11 @@ static int snps_eusb2_hsphy_probe(struct platform_device *pdev)
 
 	generic_phy = devm_phy_create(dev, NULL, &snps_eusb2_hsphy_ops);
 	if (IS_ERR(generic_phy)) {
+		ret = PTR_ERR(generic_phy);
 		dev_err(dev, "failed to create phy: %d\n", ret);
-		return PTR_ERR(generic_phy);
+		return ret;
 	}
+	phy->phy = generic_phy;
 
 	dev_set_drvdata(dev, phy);
 	phy_set_drvdata(generic_phy, phy);
@@ -623,6 +771,7 @@ static struct platform_driver snps_eusb2_hsphy_driver = {
 	.probe		= snps_eusb2_hsphy_probe,
 	.driver = {
 		.name	= "snps-eusb2-hsphy",
+		.pm	= pm_sleep_ptr(&snps_eusb2_hsphy_pm_ops),
 		.of_match_table = snps_eusb2_hsphy_of_match_table,
 	},
 };
