@@ -2560,6 +2560,11 @@ struct qmp_combo {
 
 	const struct qmp_phy_cfg *cfg;
 
+	void __iomem *base;
+	resource_size_t base_size;
+	u32 *override_seq;
+	unsigned int override_seq_len;
+
 	void __iomem *com;
 	void __iomem *aon_toggle;
 
@@ -4246,6 +4251,17 @@ static int qmp_combo_usb_power_on(struct phy *phy)
 		qmp_configure(qmp->dev, pcs_usb, cfg->pcs_usb_tbl,
 			      cfg->pcs_usb_tbl_num);
 
+	if (qmp->base && qmp->override_seq_len) {
+		unsigned int i;
+
+		for (i = 0; i < qmp->override_seq_len; i += 2)
+			writel(qmp->override_seq[i + 1],
+			       qmp->base + qmp->override_seq[i]);
+		dev_info_once(qmp->dev,
+			      "applied %u board QMP PHY register override(s)\n",
+			      qmp->override_seq_len / 2);
+	}
+
 	if (cfg->has_pwrdn_delay)
 		usleep_range(10, 20);
 
@@ -5052,15 +5068,46 @@ static int qmp_combo_parse_dt(struct qmp_combo *qmp)
 	const struct qmp_phy_cfg *cfg = qmp->cfg;
 	const struct qmp_combo_offsets *offs = cfg->offsets;
 	struct device *dev = qmp->dev;
+	struct resource *res;
 	void __iomem *base;
 	int ret;
 
 	if (!offs)
 		return -EINVAL;
 
-	base = devm_platform_ioremap_resource(pdev, 0);
+	base = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
 	if (IS_ERR(base))
 		return PTR_ERR(base);
+
+	qmp->base = base;
+	qmp->base_size = resource_size(res);
+
+	ret = of_property_count_u32_elems(dev->of_node, "qcom,qmp-phy-override-seq");
+	if (ret > 0) {
+		unsigned int count = ret;
+		unsigned int i;
+
+		if (count % 2)
+			return dev_err_probe(dev, -EINVAL,
+					     "qcom,qmp-phy-override-seq must be <offset val> pairs\n");
+
+		qmp->override_seq = devm_kcalloc(dev, count, sizeof(u32), GFP_KERNEL);
+		if (!qmp->override_seq)
+			return -ENOMEM;
+
+		ret = of_property_read_u32_array(dev->of_node, "qcom,qmp-phy-override-seq",
+						 qmp->override_seq, count);
+		if (ret)
+			return ret;
+
+		for (i = 0; i < count; i += 2) {
+			if (qmp->override_seq[i] + sizeof(u32) > qmp->base_size)
+				return dev_err_probe(dev, -EINVAL,
+						     "qcom,qmp-phy-override-seq offset %#x out of range\n",
+						     qmp->override_seq[i]);
+		}
+		qmp->override_seq_len = count;
+	}
 
 	qmp->com = base + offs->com;
 	qmp->tx = base + offs->txa;
