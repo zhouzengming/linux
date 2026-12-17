@@ -1590,6 +1590,7 @@
 &usb_1 {
 	dr_mode = "otg";
 	role-switch-default-mode = "peripheral";
+	snps,dis_u3_susphy_quirk;
 	status = "okay";
 };
 
@@ -1608,6 +1609,16 @@
 &usb_dp_qmpphy {
 	vdda-phy-supply = <&vreg_l3f_0p88>;
 	vdda-pll-supply = <&vreg_l3e_1p2>;
+
+	/*
+	 * Board-level 10 Gbps (Mode 00) & 5 Gbps (Mode 01) QSERDES V6 RX
+	 * equalization overrides from factory FV04 DTBO for un-redriven
+	 * Type-C lanes (rxa: 0x1400+{0x16c,0x180}, rxb: 0x1800+{0x15c,0x180}).
+	 */
+	qcom,qmp-phy-override-seq = <0x156c 0xee>,
+				    <0x1580 0x0d>,
+				    <0x195c 0x3f>,
+				    <0x1980 0x0e>;
 
 	status = "okay";
 };
