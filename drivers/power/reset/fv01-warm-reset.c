@@ -15,8 +15,6 @@
 #include <asm/barrier.h>
 #include <asm/virt.h>
 #include <linux/arm-smccc.h>
-#include <linux/auxiliary_bus.h>
-#include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/efi.h>
@@ -28,8 +26,6 @@
 #include <linux/of.h>
 #include <linux/phy/phy.h>
 #include <linux/reboot.h>
-#include <linux/soc/qcom/pdr.h>
-#include <linux/soc/qcom/pmic_glink.h>
 #include <linux/spmi.h>
 #include <linux/string.h>
 #include <linux/syscore_ops.h>
@@ -56,20 +52,31 @@
  * comparators so KPDPWR_N (the physical power button) cannot wake the board
  * until 12V DC is unplugged and re-applied.
  *
- * Instead, using peripherals natively owned by Apps (EE=0) under factory
- * xbl_config:
- *   1. Clear PMK8550 SDAM16 0-00 0x7f5f (0x03 -> 0x00) and set SDAM02
- *      0-00 0x719f bit 0 so the PMK8550/PM8550B shutdown PBS sequence
- *      (0x6df4 / 0x6e88) neither bounces Type-C CC (0-07 0x2b44) for
- *      Android off-mode charging nor pulses 0-07 0x1ce1 bit 2.
- *   2. Suspend PM8550B USBIN + WLSIN (ADSP BC_GENERIC_DEBUG_PROP_SET 0x46
- *      plus direct SPMI 0-07 0x2954 = 0x01 / 0x2a54 = 0x01), dropping
- *      0-07 0x1c10 bit 2 (SYSOK) to 0 while keeping 0-07 0x2852 == 0x00.
+ * During S5 Shutdown, PMK8550 PBS broadcasts a slave digital shutdown reset
+ * pulse (pbs 0x6de0: 0x5e089e82 -> 0x5e089e02) before arming rising-edge PON
+ * triggers from SDAM48 (pbs 0x433c -> 0-07 0x1c15 |= 0x04 SYSOK). Any volatile
+ * override that holds SYSOK low before S5 (such as 0-07 0x2954 = 0x01 or
+ * 0-07 0x2b44 = 0x11) is reset back to 0x00 by pbs 0x6de0, causing VBUS/SYSOK
+ * to rise 0 -> 1 after 0x1c15 is armed (spurious PON 0x71c2). Conversely, if
+ * an active USB-PD 3.0 Explicit Contract is left running into S5, the external
+ * PD Source issues a Hard Reset (VBUS 5V -> 0V -> 5V) after Hexagon ADSP dies,
+ * also creating a 0 -> 1 SYSOK rising edge.
+ *
+ * Therefore, to keep SYSOK steady (no 0 -> 1 edge after pbs 0x433c) while
+ * preserving KPDPWR_N (0-07 0x2852 == 0x00):
+ *   1. If Type-C / USBIN is attached in SYS_OFF_MODE_POWER_OFF_PREPARE, pulse
+ *      0-07 0x2b44 = 0x11 unmasked for 20 ms (letting ADSP clear 0-07 0x2d4c
+ *      USB_PDPHY_FRAME_FILTER), then mask SCHG_TYPEC/SCHG_USB IRQs and hold
+ *      0x2b44 = 0x11 until VBUS reaches vSafe0V (up to 250 ms) so the external
+ *      PD Source exits its Explicit PD 3.0 Contract; then set 0x2b44 = 0x00
+ *      and 0x2954 = 0x00 (matching pbs 0x6de0 reset state with PD disabled)
+ *      and wait for steady passive vSafe5V (0-07 0x1c10 bit 2 == 1) before S5.
+ *   2. Clear PMK8550 SDAM16 0-00 0x7f5f (0x03 -> 0x00) so pbs 0x6df4 does not
+ *      bounce Type-C CC during S5, and set SDAM02 0-00 0x719f = 0x01 so
+ *      pbs 0x6e88 skips the Android off-mode charger re-trigger (0-07 0x1ce0)
+ *      when SYSOK is already high.
  *   3. Mask PM8550 CBLPWR (0-01 0x8c16 / 0x8c14) while leaving KPDPWR_N
- *      (0-00 0x0815 bit 7) enabled.
- * Apply after device_shutdown() (SYS_OFF_MODE_POWER_OFF_PREPARE) and
- * re-assert atomically in syscore_shutdown() right before PSCI SYSTEM_OFF,
- * then restore defaults on the next boot.
+ *      (0-00 0x0815 bit 7) enabled, and restore runtime defaults on next boot.
  */
 #define PMK8550_SDAM02_SYSOK_SKIP	0x719fU
 #define PMK8550_SDAM16_SHDN_TYPEC_CFG	0x7f5fU
@@ -82,16 +89,26 @@
 #define PM8550B_PBS_INT_RT_STS		0x1c10U
 #define PM8550B_PBS_SYSOK_BIT		0x04U
 #define PM8550B_BATIF_SHIP_MODE_CTRL	0x2852U
+#define PM8550B_USB_INT_EN_CLR		0x2916U
 #define PM8550B_USB_CMD_IL		0x2954U
 #define PM8550B_WLS_CMD_IL		0x2a54U
+#define PM8550B_TYPEC_SM_STATUS		0x2b0aU
+#define PM8550B_TYPEC_VBUS_VSAFE0V	0x40U
+#define PM8550B_TYPEC_MISC_STATUS	0x2b0bU
+#define PM8550B_TYPEC_CC_ATTACHED	0x01U
+#define PM8550B_TYPEC_INT_EN_SET	0x2b15U
+#define PM8550B_TYPEC_INT_EN_CLR	0x2b16U
+#define PM8550B_TYPEC_INT_DEFAULT	0x1dU
+#define PM8550B_TYPEC_MODE_CFG		0x2b44U
+#define PM8550B_TYPEC_ROLE_MASK		0x07U
+#define PM8550B_TYPEC_DEFAULT_DRP	0x10U
+#define PM8550B_TYPEC_DISABLE_CMD	0x11U
+#define PM8550B_TYPEC_INT_EN_CFG1	0x2b5eU
+#define PM8550B_TYPEC_INT_CFG1_DEFAULT	0x03U
 #define PM8550B_EUSB2_RPTR_STATUS	0xfd08U
 #define PM8550B_EUSB2_EN_CTL1		0xfd46U
 #define PM8550B_EUSB2_FORCE_EN_5	0xfde8U
 #define PM8550B_EUSB2_FORCE_VAL_5	0xfdedU
-
-#define BC_GENERIC_DEBUG_PROP_SET	0x46U
-#define FV04_DBG_PROP_USB_ICL		0U
-#define FV04_DBG_PROP_INPUT_SUSPEND	2U
 
 enum fv01_reset_target {
 	FV01_RESET_NORMAL = 0,
@@ -208,143 +225,6 @@ static void fv01_program_warm_cookies(void)
 #endif
 }
 
-#if IS_REACHABLE(CONFIG_QCOM_PMIC_GLINK) && !IS_ENABLED(CONFIG_BATTERY_QCOM_BATTMGR)
-struct fv04_dbg_prop_req {
-	struct pmic_glink_hdr hdr;
-	__le32 prop_id;
-	__le32 data;
-};
-
-struct fv04_dbg_prop_resp {
-	struct pmic_glink_hdr hdr;
-	__le32 status;
-};
-
-static struct pmic_glink_client *fv04_battmgr_client;
-static struct completion fv04_battmgr_ack;
-static bool fv04_battmgr_service_up;
-static u32 fv04_battmgr_last_status;
-static bool fv04_aux_drv_registered;
-
-static void fv04_battmgr_callback(const void *data, size_t len, void *priv)
-{
-	const struct fv04_dbg_prop_resp *resp = data;
-
-	if (len < sizeof(struct pmic_glink_hdr))
-		return;
-	if (le32_to_cpu(resp->hdr.opcode) != BC_GENERIC_DEBUG_PROP_SET)
-		return;
-
-	fv04_battmgr_last_status = (len >= sizeof(*resp)) ?
-				   le32_to_cpu(resp->status) : 0U;
-	complete(&fv04_battmgr_ack);
-}
-
-static void fv04_battmgr_pdr_notify(void *priv, int state)
-{
-	fv04_battmgr_service_up = (state == SERVREG_SERVICE_STATE_UP);
-}
-
-static int fv04_battmgr_send_dbg_prop(u32 prop_id, u32 val)
-{
-	struct fv04_dbg_prop_req req = {
-		.hdr.owner = cpu_to_le32(PMIC_GLINK_OWNER_BATTMGR),
-		.hdr.type = cpu_to_le32(PMIC_GLINK_REQ_RESP),
-		.hdr.opcode = cpu_to_le32(BC_GENERIC_DEBUG_PROP_SET),
-		.prop_id = cpu_to_le32(prop_id),
-		.data = cpu_to_le32(val),
-	};
-	unsigned long left;
-	int rc;
-
-	if (!fv04_battmgr_client || !fv04_battmgr_service_up)
-		return -ENODEV;
-
-	reinit_completion(&fv04_battmgr_ack);
-	fv04_battmgr_last_status = 0xffffffffU;
-	rc = pmic_glink_send(fv04_battmgr_client, &req, sizeof(req));
-	if (rc < 0)
-		return rc;
-
-	left = wait_for_completion_timeout(&fv04_battmgr_ack,
-					   msecs_to_jiffies(800));
-	if (!left)
-		return -ETIMEDOUT;
-
-	return fv04_battmgr_last_status ? -EIO : 0;
-}
-
-static int fv04_suspend_charger_inputs_for_poweroff(void)
-{
-	int rc0, rc2;
-
-	rc0 = fv04_battmgr_send_dbg_prop(FV04_DBG_PROP_USB_ICL, 0U);
-	rc2 = fv04_battmgr_send_dbg_prop(FV04_DBG_PROP_INPUT_SUSPEND, 0U);
-	return rc0 ? rc0 : rc2;
-}
-
-static int fv04_battmgr_aux_probe(struct auxiliary_device *adev,
-				  const struct auxiliary_device_id *id)
-{
-	struct pmic_glink_client *cl;
-
-	init_completion(&fv04_battmgr_ack);
-	cl = devm_pmic_glink_client_alloc(&adev->dev, PMIC_GLINK_OWNER_BATTMGR,
-					  fv04_battmgr_callback,
-					  fv04_battmgr_pdr_notify, NULL);
-	if (IS_ERR(cl))
-		return PTR_ERR(cl);
-
-	fv04_battmgr_client = cl;
-	pmic_glink_client_register(cl);
-	return 0;
-}
-
-static void fv04_battmgr_aux_remove(struct auxiliary_device *adev)
-{
-	fv04_battmgr_service_up = false;
-	fv04_battmgr_client = NULL;
-}
-
-static const struct auxiliary_device_id fv04_battmgr_aux_ids[] = {
-	{ .name = "pmic_glink.power-supply" },
-	{},
-};
-
-static struct auxiliary_driver fv04_battmgr_aux_drv = {
-	.name = "fv04_poweroff_battmgr",
-	.probe = fv04_battmgr_aux_probe,
-	.remove = fv04_battmgr_aux_remove,
-	.id_table = fv04_battmgr_aux_ids,
-};
-
-static void fv04_register_battmgr_poweroff_helper(void)
-{
-	int rc = auxiliary_driver_register(&fv04_battmgr_aux_drv);
-
-	if (rc)
-		pr_warn("fv01-warm-reset: failed to register FV04 battmgr helper: %d\n",
-			rc);
-	else
-		fv04_aux_drv_registered = true;
-}
-
-static void fv04_unregister_battmgr_poweroff_helper(void)
-{
-	if (fv04_aux_drv_registered) {
-		auxiliary_driver_unregister(&fv04_battmgr_aux_drv);
-		fv04_aux_drv_registered = false;
-	}
-}
-#else
-static inline int fv04_suspend_charger_inputs_for_poweroff(void)
-{
-	return -EOPNOTSUPP;
-}
-static inline void fv04_register_battmgr_poweroff_helper(void) {}
-static inline void fv04_unregister_battmgr_poweroff_helper(void) {}
-#endif
-
 #if IS_ENABLED(CONFIG_SPMI)
 static struct spmi_device *fv04_spmi_s0;
 static struct spmi_device *fv04_spmi_s1;
@@ -378,14 +258,15 @@ static int fv04_spmi_write8(struct spmi_device *sdev, u16 addr, u8 val)
 
 static void fv04_init_pon_spmi(void)
 {
-	u8 v8c15 = 0xff, v1c10 = 0xff, v2852 = 0xff, v2954 = 0xff, v7f5f = 0xff;
+	u8 v8c15 = 0xff, v1c10 = 0xff, v2852 = 0xff, v2954 = 0xff;
+	u8 v2b15 = 0xff, v2b44 = 0xff, v2b5e = 0xff, v7f5f = 0xff;
 	int w8c = -ENODEV;
 
 	fv04_spmi_s0 = fv04_get_spmi_dev("/soc@0/spmi@c400000/pmic@0");
 	fv04_spmi_s1 = fv04_get_spmi_dev("/soc@0/spmi@c400000/pmic@1");
 	fv04_spmi_s7 = fv04_get_spmi_dev("/soc@0/spmi@c400000/pmic@7");
 
-	/* Restore normal runtime SDAM and charger input state on every boot */
+	/* Restore normal runtime SDAM, Type-C DRP, and charger input state on every boot */
 	if (fv04_spmi_s0) {
 		fv04_spmi_write8(fv04_spmi_s0, PMK8550_SDAM02_SYSOK_SKIP, 0x00U);
 		fv04_spmi_write8(fv04_spmi_s0, PMK8550_SDAM16_SHDN_TYPEC_CFG,
@@ -399,13 +280,27 @@ static void fv04_init_pon_spmi(void)
 	if (fv04_spmi_s7) {
 		fv04_spmi_write8(fv04_spmi_s7, PM8550B_USB_CMD_IL, 0x00U);
 		fv04_spmi_write8(fv04_spmi_s7, PM8550B_WLS_CMD_IL, 0x00U);
+		if (!fv04_spmi_read8(fv04_spmi_s7, PM8550B_TYPEC_INT_EN_CFG1, &v2b5e) &&
+		    (v2b5e & PM8550B_TYPEC_INT_CFG1_DEFAULT) != PM8550B_TYPEC_INT_CFG1_DEFAULT)
+			fv04_spmi_write8(fv04_spmi_s7, PM8550B_TYPEC_INT_EN_CFG1,
+					 PM8550B_TYPEC_INT_CFG1_DEFAULT);
+		if (!fv04_spmi_read8(fv04_spmi_s7, PM8550B_TYPEC_INT_EN_SET, &v2b15) &&
+		    (v2b15 & PM8550B_TYPEC_INT_DEFAULT) != PM8550B_TYPEC_INT_DEFAULT)
+			fv04_spmi_write8(fv04_spmi_s7, PM8550B_TYPEC_INT_EN_SET,
+					 PM8550B_TYPEC_INT_DEFAULT);
+		if (!fv04_spmi_read8(fv04_spmi_s7, PM8550B_TYPEC_MODE_CFG, &v2b44) &&
+		    (v2b44 & PM8550B_TYPEC_ROLE_MASK) != 0U) {
+			fv04_spmi_write8(fv04_spmi_s7, PM8550B_TYPEC_MODE_CFG,
+					 PM8550B_TYPEC_DEFAULT_DRP);
+			fv04_spmi_read8(fv04_spmi_s7, PM8550B_TYPEC_MODE_CFG, &v2b44);
+		}
 		fv04_spmi_read8(fv04_spmi_s7, PM8550B_PBS_INT_RT_STS, &v1c10);
 		fv04_spmi_read8(fv04_spmi_s7, PM8550B_BATIF_SHIP_MODE_CTRL, &v2852);
 		fv04_spmi_read8(fv04_spmi_s7, PM8550B_USB_CMD_IL, &v2954);
 	}
 
-	pr_info("fv01-warm-reset: FV04 PON init 8c15=0x%x(wr=%d) 1c10=0x%x 2954=0x%x 2852=0x%x 7f5f=0x%x\n",
-		v8c15, w8c, v1c10, v2954, v2852, v7f5f);
+	pr_info("fv01-warm-reset: FV04 PON init 8c15=0x%x(wr=%d) 1c10=0x%x 2b44=0x%x 2954=0x%x 2852=0x%x 7f5f=0x%x\n",
+		v8c15, w8c, v1c10, v2b44, v2954, v2852, v7f5f);
 }
 
 static void fv04_release_pon_spmi(void)
@@ -418,15 +313,15 @@ static void fv04_release_pon_spmi(void)
 	fv04_spmi_s7 = NULL;
 }
 
-static void fv04_apply_poweroff_spmi_regs(void)
+static void fv04_apply_poweroff_sdam_and_cblpwr(void)
 {
 	if (fv04_spmi_s0) {
 		fv04_spmi_write8(fv04_spmi_s0, PMK8550_SDAM16_SHDN_TYPEC_CFG, 0x00U);
 		fv04_spmi_write8(fv04_spmi_s0, PMK8550_SDAM02_SYSOK_SKIP, 0x01U);
 	}
 	if (fv04_spmi_s7) {
-		fv04_spmi_write8(fv04_spmi_s7, PM8550B_USB_CMD_IL, 0x01U);
-		fv04_spmi_write8(fv04_spmi_s7, PM8550B_WLS_CMD_IL, 0x01U);
+		fv04_spmi_write8(fv04_spmi_s7, PM8550B_USB_CMD_IL, 0x00U);
+		fv04_spmi_write8(fv04_spmi_s7, PM8550B_WLS_CMD_IL, 0x00U);
 	}
 	if (fv04_spmi_s1) {
 		fv04_spmi_write8(fv04_spmi_s1, PM8550_GPIO5_CBLPWR_EN_CLR, 0x01U);
@@ -436,60 +331,100 @@ static void fv04_apply_poweroff_spmi_regs(void)
 
 static void fv04_prepare_poweroff_pon_state(const char *stage)
 {
-	u8 v1c10 = 0xff, v2852 = 0xff, v2954 = 0xff, v7f5f = 0xff, v719f = 0xff;
-	int rc_glink, i;
+	u8 v1c10 = 0xff, v2852 = 0xff, v2954 = 0xff, v2b0a = 0xff, v2b0b = 0xff;
+	u8 v2b44 = 0xff, v7f5f = 0xff, v719f = 0xff;
+	int i;
 
-	rc_glink = fv04_suspend_charger_inputs_for_poweroff();
-	fv04_apply_poweroff_spmi_regs();
+	fv04_apply_poweroff_sdam_and_cblpwr();
 
 	if (fv04_spmi_s7) {
-		for (i = 0; i < 25; i++) {
-			if (!fv04_spmi_read8(fv04_spmi_s7, PM8550B_PBS_INT_RT_STS, &v1c10) &&
-			    !(v1c10 & PM8550B_PBS_SYSOK_BIT))
-				break;
-			msleep(10);
-			fv04_spmi_write8(fv04_spmi_s7, PM8550B_USB_CMD_IL, 0x01U);
+		fv04_spmi_read8(fv04_spmi_s7, PM8550B_PBS_INT_RT_STS, &v1c10);
+		fv04_spmi_read8(fv04_spmi_s7, PM8550B_TYPEC_MISC_STATUS, &v2b0b);
+
+		if ((v1c10 & PM8550B_PBS_SYSOK_BIT) ||
+		    (v2b0b & PM8550B_TYPEC_CC_ATTACHED)) {
+			/*
+			 * Step 1: Unmasked 20 ms TYPEC_DISABLE_CMD pulse so ADSP
+			 * disables USB_PDPHY frame filter (0-07 0x2d4c -> 0x00),
+			 * then mask Type-C/USB IRQs and hold CC open up to 250 ms
+			 * until the PD Source drops VBUS to vSafe0V.
+			 */
+			fv04_spmi_write8(fv04_spmi_s7, PM8550B_TYPEC_MODE_CFG,
+					 PM8550B_TYPEC_DISABLE_CMD);
+			msleep(20);
+			fv04_spmi_write8(fv04_spmi_s7, PM8550B_TYPEC_INT_EN_CFG1, 0x00U);
+			fv04_spmi_write8(fv04_spmi_s7, PM8550B_TYPEC_INT_EN_CLR, 0xffU);
+			fv04_spmi_write8(fv04_spmi_s7, PM8550B_USB_INT_EN_CLR, 0xffU);
+			fv04_spmi_write8(fv04_spmi_s7, PM8550B_TYPEC_MODE_CFG,
+					 PM8550B_TYPEC_DISABLE_CMD);
+			for (i = 0; i < 25; i++) {
+				msleep(10);
+				if (!fv04_spmi_read8(fv04_spmi_s7,
+						     PM8550B_TYPEC_SM_STATUS,
+						     &v2b0a) &&
+				    (v2b0a & PM8550B_TYPEC_VBUS_VSAFE0V))
+					break;
+			}
+			msleep(50);
+
+			/*
+			 * Step 2: Re-attach passive Rd at 0x2b44 = 0x00 (matching
+			 * pbs 0x6de0 reset state) with ADSP IRQs masked so no new
+			 * USB-PD contract starts, and wait for steady vSafe5V
+			 * (SYSOK == 1) before entering S5.
+			 */
+			fv04_spmi_write8(fv04_spmi_s7, PM8550B_USB_CMD_IL, 0x00U);
+			fv04_spmi_write8(fv04_spmi_s7, PM8550B_TYPEC_MODE_CFG, 0x00U);
+			for (i = 0; i < 50; i++) {
+				msleep(10);
+				if (!fv04_spmi_read8(fv04_spmi_s7,
+						     PM8550B_PBS_INT_RT_STS,
+						     &v1c10) &&
+				    (v1c10 & PM8550B_PBS_SYSOK_BIT))
+					break;
+			}
+			msleep(100);
 		}
+
+		fv04_spmi_read8(fv04_spmi_s7, PM8550B_PBS_INT_RT_STS, &v1c10);
+		fv04_spmi_read8(fv04_spmi_s7, PM8550B_TYPEC_SM_STATUS, &v2b0a);
 		fv04_spmi_read8(fv04_spmi_s7, PM8550B_BATIF_SHIP_MODE_CTRL, &v2852);
 		fv04_spmi_read8(fv04_spmi_s7, PM8550B_USB_CMD_IL, &v2954);
+		fv04_spmi_read8(fv04_spmi_s7, PM8550B_TYPEC_MODE_CFG, &v2b44);
 	}
 	if (fv04_spmi_s0) {
 		fv04_spmi_read8(fv04_spmi_s0, PMK8550_SDAM16_SHDN_TYPEC_CFG, &v7f5f);
 		fv04_spmi_read8(fv04_spmi_s0, PMK8550_SDAM02_SYSOK_SKIP, &v719f);
 	}
 
-	pr_emerg("fv01-warm-reset: FV04 poweroff %s (glink=%d 1c10=0x%x 2954=0x%x 7f5f=0x%x 719f=0x%x 2852=0x%x)\n",
-		 stage, rc_glink, v1c10, v2954, v7f5f, v719f, v2852);
+	pr_emerg("fv01-warm-reset: FV04 poweroff %s (1c10=0x%x 2b44=0x%x 2b0a=0x%x 2954=0x%x 7f5f=0x%x 719f=0x%x 2852=0x%x)\n",
+		 stage, v1c10, v2b44, v2b0a, v2954, v7f5f, v719f, v2852);
 }
 
 static void fv04_syscore_shutdown(void *data)
 {
-	u8 v1c10 = 0xff, v2852 = 0xff, v2954 = 0xff, v7f5f = 0xff, v719f = 0xff;
-	int i;
+	u8 v1c10 = 0xff, v2852 = 0xff, v2954 = 0xff, v2b0a = 0xff, v2b44 = 0xff;
+	u8 v7f5f = 0xff, v719f = 0xff;
 
 	if (!fv04_psci_warm_mode || system_state != SYSTEM_POWER_OFF)
 		return;
 
-	fv04_apply_poweroff_spmi_regs();
+	fv04_apply_poweroff_sdam_and_cblpwr();
 
 	if (fv04_spmi_s7) {
-		for (i = 0; i < 20; i++) {
-			if (!fv04_spmi_read8(fv04_spmi_s7, PM8550B_PBS_INT_RT_STS, &v1c10) &&
-			    !(v1c10 & PM8550B_PBS_SYSOK_BIT))
-				break;
-			udelay(1000);
-			fv04_spmi_write8(fv04_spmi_s7, PM8550B_USB_CMD_IL, 0x01U);
-		}
+		fv04_spmi_read8(fv04_spmi_s7, PM8550B_PBS_INT_RT_STS, &v1c10);
 		fv04_spmi_read8(fv04_spmi_s7, PM8550B_BATIF_SHIP_MODE_CTRL, &v2852);
 		fv04_spmi_read8(fv04_spmi_s7, PM8550B_USB_CMD_IL, &v2954);
+		fv04_spmi_read8(fv04_spmi_s7, PM8550B_TYPEC_SM_STATUS, &v2b0a);
+		fv04_spmi_read8(fv04_spmi_s7, PM8550B_TYPEC_MODE_CFG, &v2b44);
 	}
 	if (fv04_spmi_s0) {
 		fv04_spmi_read8(fv04_spmi_s0, PMK8550_SDAM16_SHDN_TYPEC_CFG, &v7f5f);
 		fv04_spmi_read8(fv04_spmi_s0, PMK8550_SDAM02_SYSOK_SKIP, &v719f);
 	}
 
-	pr_emerg("fv01-warm-reset: FV04 syscore poweroff (1c10=0x%x 2954=0x%x 7f5f=0x%x 719f=0x%x 2852=0x%x)\n",
-		 v1c10, v2954, v7f5f, v719f, v2852);
+	pr_emerg("fv01-warm-reset: FV04 syscore poweroff (1c10=0x%x 2b44=0x%x 2b0a=0x%x 2954=0x%x 7f5f=0x%x 719f=0x%x 2852=0x%x)\n",
+		 v1c10, v2b44, v2b0a, v2954, v7f5f, v719f, v2852);
 }
 
 static void fv04_assert_eusb2_repeater_for_edl(void)
@@ -520,10 +455,7 @@ static bool fv04_syscore_registered;
 static inline void fv04_init_pon_spmi(void) {}
 static inline void fv04_release_pon_spmi(void) {}
 static inline void fv04_assert_eusb2_repeater_for_edl(void) {}
-static inline void fv04_prepare_poweroff_pon_state(const char *stage)
-{
-	fv04_suspend_charger_inputs_for_poweroff();
-}
+static inline void fv04_prepare_poweroff_pon_state(const char *stage) {}
 #endif
 
 static struct sys_off_handler *fv04_poweroff_prep_hdl;
@@ -540,10 +472,8 @@ static int fv01_warm_reboot_notify(struct notifier_block *nb,
 {
 	const char *cmd = data;
 
-	if (action == SYS_POWER_OFF && fv04_psci_warm_mode) {
-		fv04_prepare_poweroff_pon_state("pre-dev-shutdown");
+	if (action == SYS_POWER_OFF && fv04_psci_warm_mode)
 		return NOTIFY_DONE;
-	}
 
 	if (action != SYS_RESTART || !cmd) {
 		fv01_target = FV01_RESET_NORMAL;
@@ -635,7 +565,6 @@ static int __init fv01_warm_reset_init(void)
 		goto err_unreg_reboot;
 
 	if (fv04_psci_warm_mode) {
-		fv04_register_battmgr_poweroff_helper();
 		fv04_init_pon_spmi();
 		fv04_poweroff_prep_hdl = register_sys_off_handler(
 			SYS_OFF_MODE_POWER_OFF_PREPARE, SYS_OFF_PRIO_DEFAULT,
@@ -664,7 +593,6 @@ err_unreg_reboot:
 	unregister_sys_off_handler(fv04_poweroff_prep_hdl);
 	fv04_poweroff_prep_hdl = NULL;
 	fv04_release_pon_spmi();
-	fv04_unregister_battmgr_poweroff_helper();
 	unregister_reboot_notifier(&fv01_warm_reboot_nb);
 err_unmap:
 	if (fv01_imem_base) {
