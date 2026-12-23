@@ -15457,10 +15457,19 @@ int tc956xmac_vf_dvr_probe(struct device *device,
 #else
 
 #ifndef TC956X_SRIOV_VF
-	ret = of_get_mac_address(priv->device->of_node, dev_addr[priv->probe_seq_no]);
-	if (ret == -EPROBE_DEFER)
-		return dev_err_probe(priv->device, ret,
-				     "Deferring probe for MAC address from DTB/NVMEM\n");
+	{
+		u8 dt_mac[ETH_ALEN];
+
+		ret = of_get_mac_address(priv->device->of_node, dt_mac);
+		if (ret == -EPROBE_DEFER)
+			return dev_err_probe(priv->device, ret,
+					     "Deferring probe for MAC address from DTB/NVMEM\n");
+		if (!ret && is_valid_ether_addr(dt_mac)) {
+			memcpy(dev_addr[priv->probe_seq_no], dt_mac, ETH_ALEN);
+		} else {
+			eth_random_addr(dev_addr[priv->probe_seq_no]);
+		}
+	}
 #endif
 
 #endif /* EEPROM_MAC_ADDR */

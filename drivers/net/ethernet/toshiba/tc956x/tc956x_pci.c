@@ -3090,10 +3090,23 @@ static int tc956xmac_pci_probe(struct pci_dev *pdev,
 	 * copy index 0 as the global default.
 	 */
 	if ((tc956x_eth_ports_bdf[0] == 0xFFFF) &&
-	    (res.device_num <= (TC956X_TOT_CASCADE_DEV * 2)) &&
-	    (macX_interface[0] != 0xFF) &&
-	    (macX_interface[res.device_num] == 0xFF))
-		macX_interface[res.device_num] = macX_interface[0];
+	    (res.device_num <= (TC956X_TOT_CASCADE_DEV * 2))) {
+		if ((macX_interface[0] != 0xFF) &&
+		    (macX_interface[res.device_num] == 0xFF))
+			macX_interface[res.device_num] = macX_interface[0];
+		if ((portX_c45_state[0] != 0xFF) &&
+		    (portX_c45_state[res.device_num] == 0xFF))
+			portX_c45_state[res.device_num] = portX_c45_state[0];
+		if ((portX_mdc[0] != 0xFF) &&
+		    (portX_mdc[res.device_num] == 0xFF))
+			portX_mdc[res.device_num] = portX_mdc[0];
+		if ((portX_phyaddr[0] != 0) &&
+		    (portX_phyaddr[res.device_num] == 0))
+			portX_phyaddr[res.device_num] = portX_phyaddr[0];
+		if ((macX_link_down_macrst[0] != 0xFF) &&
+		    (macX_link_down_macrst[res.device_num] == 0xFF))
+			macX_link_down_macrst[res.device_num] = macX_link_down_macrst[0];
+	}
 
 	if (res.device_num == 0xFF) {
 		res.device_num = (TC956X_TOT_CASCADE_DEV*2); /* Use the slot at the end of array for non-matching devices */
