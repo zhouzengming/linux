@@ -43,13 +43,6 @@
 		stdout-path = "serial0:115200n8";
 	};
 
-	memory@80000000 {
-		device_type = "memory";
-		reg = <0 0x80000000 0 0x39300000>,
-		      <1 0x80000000 1 0x0>,
-		      <0 0xc0000000 0 0xc0000000>;
-	};
-
 	hypervisor-watchdog {
 		compatible = "qcom,hh-watchdog";
 	};
