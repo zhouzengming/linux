@@ -14813,15 +14813,26 @@ static int ath12k_mac_hw_register(struct ath12k_hw *ah)
 	u32 ht_cap = U32_MAX, antennas_rx = 0, antennas_tx = 0;
 	bool is_6ghz = false, is_raw_mode = false, is_monitor_disable = false;
 	u8 *mac_addr = NULL;
+	u8 dt_mac[ETH_ALEN];
+	bool has_dt_mac = false;
 	u8 mbssid_max_interfaces = 0;
 
 	wiphy->max_ap_assoc_sta = 0;
+
+	if (!device_get_mac_address(ab->dev, dt_mac) &&
+	    is_valid_ether_addr(dt_mac)) {
+		ether_addr_copy(ab->mac_addr, dt_mac);
+		has_dt_mac = true;
+	}
 
 	for_each_ar(ah, ar, i) {
 		u32 ht_cap_info = 0;
 
 		pdev = ar->pdev;
-		if (ar->ab->pdevs_macaddr_valid) {
+		if (has_dt_mac) {
+			ether_addr_copy(ar->mac_addr, dt_mac);
+			ar->mac_addr[4] += ar->pdev_idx;
+		} else if (ar->ab->pdevs_macaddr_valid) {
 			ether_addr_copy(ar->mac_addr, pdev->mac_addr);
 		} else {
 			ether_addr_copy(ar->mac_addr, ar->ab->mac_addr);
