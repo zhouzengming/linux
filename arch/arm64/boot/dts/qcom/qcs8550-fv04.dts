@@ -567,7 +567,7 @@
 		vdd3v3-supply = <&common_power>;
 		enable-gpios = <&tlmm 3 GPIO_ACTIVE_HIGH>;
 		reset-gpios = <&tlmm 35 GPIO_ACTIVE_HIGH>;
-		det-gpios = <&tlmm 155 GPIO_ACTIVE_HIGH>;
+		det-gpios = <&tlmm 155 GPIO_ACTIVE_LOW>;
 		irq-gpios = <&tlmm 8 GPIO_ACTIVE_HIGH>;
 		pinctrl-names = "default";
 		pinctrl-0 = <&lt6911c_default>;
