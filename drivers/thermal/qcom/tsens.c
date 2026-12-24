@@ -659,8 +659,13 @@ static irqreturn_t tsens_critical_irq_thread(int irq, void *data)
 		const struct tsens_sensor *s = &priv->sensor[i];
 		u32 hw_id = s->hw_id;
 
-		if (!s->tzd)
+		if (!s->tzd) {
+			if (priv->feat->crit_int &&
+			    tsens_version(priv) >= VER_0_1 &&
+			    tsens_threshold_violated(priv, hw_id, &d))
+				tsens_set_interrupt(priv, hw_id, CRITICAL, false);
 			continue;
+		}
 		if (!tsens_threshold_violated(priv, hw_id, &d))
 			continue;
 		ret = get_temp_tsens_valid(s, &temp);
@@ -706,9 +711,7 @@ static irqreturn_t tsens_irq_thread(int irq, void *data)
 		const struct tsens_sensor *s = &priv->sensor[i];
 		u32 hw_id = s->hw_id;
 
-		if (!s->tzd)
-			continue;
-		if (READ_ONCE(s->irq_disabled)) {
+		if (!s->tzd || READ_ONCE(s->irq_disabled)) {
 			if (tsens_version(priv) >= VER_0_1 &&
 			    tsens_threshold_violated(priv, hw_id, &d)) {
 				unsigned long flags;
@@ -1371,8 +1374,24 @@ static int tsens_register(struct tsens_priv *priv)
 		tzd = devm_thermal_of_zone_register(priv->dev, priv->sensor[i].hw_id,
 						    &priv->sensor[i],
 						    &tsens_of_ops);
-		if (IS_ERR(tzd))
+		if (IS_ERR(tzd)) {
+			WRITE_ONCE(priv->sensor[i].irq_disabled, true);
+			if (tsens_version(priv) >= VER_0_1) {
+				unsigned long flags;
+
+				spin_lock_irqsave(&priv->ul_lock, flags);
+				tsens_set_interrupt(priv, priv->sensor[i].hw_id,
+						    LOWER, false);
+				tsens_set_interrupt(priv, priv->sensor[i].hw_id,
+						    UPPER, false);
+				if (priv->feat->crit_int)
+					tsens_set_interrupt(priv,
+							    priv->sensor[i].hw_id,
+							    CRITICAL, false);
+				spin_unlock_irqrestore(&priv->ul_lock, flags);
+			}
 			continue;
+		}
 		priv->sensor[i].tzd = tzd;
 		if (priv->ops->enable)
 			priv->ops->enable(priv, i);
