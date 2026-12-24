@@ -349,15 +349,42 @@
 		/delete-node/ cpuss0-thermal;
 
 		/*
-		 * Expose CPU subsystem sensor (tsens0 ch1) under the canonical
-		 * "cpu-thermal" name so standard Linux monitors detect CPU temp.
+		 * Expose boot-cluster CPU subsystem sensor (tsens0 ch1, Cluster 0
+		 * CPU0..2) under the canonical "cpu-thermal" name and bind the
+		 * kernel fallback PWM fan curve here so 6-core Partial Goods SKUs
+		 * with Cluster 1 (CPU3..4 / cpuss1-thermal) fused off always
+		 * retain active thermal fan cooling.
 		 */
 		cpu-thermal {
-			polling-delay-passive = <0>;
-			polling-delay = <0>;
+			polling-delay-passive = <250>;
+			polling-delay = <1000>;
 			thermal-sensors = <&tsens0 1>;
 
 			trips {
+				cpu_fan_t0: fan-trip0 {
+					temperature = <35000>;
+					hysteresis = <5000>;
+					type = "active";
+				};
+
+				cpu_fan_t1: fan-trip1 {
+					temperature = <50000>;
+					hysteresis = <2000>;
+					type = "active";
+				};
+
+				cpu_fan_t2: fan-trip2 {
+					temperature = <70000>;
+					hysteresis = <2000>;
+					type = "active";
+				};
+
+				cpu_fan_t3: fan-trip3 {
+					temperature = <80000>;
+					hysteresis = <2000>;
+					type = "active";
+				};
+
 				reset-mon-config {
 					temperature = <115000>;
 					hysteresis = <5000>;
@@ -370,56 +397,25 @@
 					type = "critical";
 				};
 			};
-		};
-
-		cpuss1-thermal {
-			polling-delay-passive = <250>;
-			polling-delay = <1000>;
-
-			trips {
-				cpuss1_fan_t0: fan-trip0 {
-					temperature = <35000>;
-					hysteresis = <5000>;
-					type = "active";
-				};
-
-				cpuss1_fan_t1: fan-trip1 {
-					temperature = <50000>;
-					hysteresis = <2000>;
-					type = "active";
-				};
-
-				cpuss1_fan_t2: fan-trip2 {
-					temperature = <70000>;
-					hysteresis = <2000>;
-					type = "active";
-				};
-
-				cpuss1_fan_t3: fan-trip3 {
-					temperature = <80000>;
-					hysteresis = <2000>;
-					type = "active";
-				};
-			};
 
 			cooling-maps {
 				map-fan0 {
-					trip = <&cpuss1_fan_t0>;
+					trip = <&cpu_fan_t0>;
 					cooling-device = <&fan0 1 1>;
 				};
 
 				map-fan1 {
-					trip = <&cpuss1_fan_t1>;
+					trip = <&cpu_fan_t1>;
 					cooling-device = <&fan0 2 2>;
 				};
 
 				map-fan2 {
-					trip = <&cpuss1_fan_t2>;
+					trip = <&cpu_fan_t2>;
 					cooling-device = <&fan0 3 3>;
 				};
 
 				map-fan3 {
-					trip = <&cpuss1_fan_t3>;
+					trip = <&cpu_fan_t3>;
 					cooling-device = <&fan0 4 4>;
 				};
 			};
@@ -1267,13 +1263,13 @@
 	status = "okay";
 };
 
-&scm {
+&qup_uart7_default {
 	/*
-	 * Omit qcom,dload-mode so a transient fastboot-boot panic warm-reboots
-	 * cleanly back into the factory Ubuntu boot_a image (preserving ramoops)
-	 * rather than trapping into USB 900E Sahara RamDump mode.
+	 * Pull debug UART7 RX (gpio27) idle-high when no external 1.8V UART
+	 * cable is attached so floating RX noise cannot assert RX_BREAK.
 	 */
-	/delete-property/ qcom,dload-mode;
+	/delete-property/ bias-disable;
+	bias-pull-up;
 };
 
 &sdhc_2 {
