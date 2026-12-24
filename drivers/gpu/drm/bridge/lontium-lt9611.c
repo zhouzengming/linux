@@ -952,86 +952,115 @@ static irqreturn_t lt9611_irq_thread_handler(int irq, void *dev_id)
 	unsigned int irq_flag0 = 0;
 	unsigned int irq_flag3 = 0;
 	unsigned int hpd_val = 0;
+	bool force_hpd_check = false;
 	bool connected;
-	int i;
+	int i, pass;
 
-	if (lt9611_reg_read_retry(lt9611, 0x820f, &irq_flag3) ||
-	    lt9611_reg_read_retry(lt9611, 0x820c, &irq_flag0))
-		return IRQ_HANDLED;
+	for (pass = 0; pass < 4; pass++) {
+		irq_flag0 = 0;
+		irq_flag3 = 0;
+		if (lt9611_reg_read_retry(lt9611, 0x820f, &irq_flag3) ||
+		    lt9611_reg_read_retry(lt9611, 0x820c, &irq_flag0)) {
+			/*
+			 * Clear HPD IRQ latches even on transient read failure
+			 * so active-low INT cannot remain stuck low on an
+			 * EDGE_FALLING host GPIO interrupt line.
+			 */
+			lt9611_reg_write_retry(lt9611, 0x8207, 0xff);
+			lt9611_reg_write_retry(lt9611, 0x8207, 0x3f);
+			return IRQ_HANDLED;
+		}
 
-	/* video input changed */
-	if (irq_flag0 & 0x01) {
-		dev_info(lt9611->dev, "video input changed\n");
-		regmap_write(lt9611->regmap, 0x829e, 0xff);
-		regmap_write(lt9611->regmap, 0x829e, 0xf7);
-		regmap_write(lt9611->regmap, 0x8204, 0xff);
-		regmap_write(lt9611->regmap, 0x8204, 0xfe);
-	}
+		/* video input changed */
+		if (irq_flag0 & 0x01) {
+			dev_info(lt9611->dev, "video input changed\n");
+			regmap_write(lt9611->regmap, 0x829e, 0xff);
+			regmap_write(lt9611->regmap, 0x829e, 0xf7);
+			regmap_write(lt9611->regmap, 0x8204, 0xff);
+			regmap_write(lt9611->regmap, 0x8204, 0xfe);
+		}
 
-	if (!(irq_flag3 & 0xc0))
-		return IRQ_HANDLED;
+		if (!(irq_flag3 & 0xc0) && !force_hpd_check)
+			break;
+		force_hpd_check = false;
 
-	lt9611_reg_write_retry(lt9611, 0x8207, 0xff);
-	lt9611_reg_write_retry(lt9611, 0x8207, 0x3f);
+		lt9611_reg_write_retry(lt9611, 0x8207, 0xff);
+		lt9611_reg_write_retry(lt9611, 0x8207, 0x3f);
 
-	if (lt9611_reg_read_retry(lt9611, 0x825e, &hpd_val))
-		return IRQ_HANDLED;
+		if (lt9611_reg_read_retry(lt9611, 0x825e, &hpd_val))
+			return IRQ_HANDLED;
 
-	connected = !!(hpd_val & (BIT(2) | BIT(0)));
+		connected = !!(hpd_val & (BIT(2) | BIT(0)));
 
-	/*
-	 * Many HDMI monitors pulse HPD low for 0.5-2.0 s when scanning inputs
-	 * or entering DPMS standby, and some monitors hold HPD low continuously
-	 * throughout DPMS standby while keeping DDC (+5V EDID EEPROM at 0x50)
-	 * powered. Debounce transient HPD pulses, and when already in DPMS
-	 * sleep on HDMI, verify via DDC whether the sink is genuinely unplugged
-	 * before tearing down the connector (which would prevent wake).
-	 */
-	if (!connected && lt9611->hdmi_status == connector_status_connected) {
-		bool hdmi_sleeping = lt9611->sleep &&
-				     lt9611->exposed_sink != LT9611_SINK_DSI_FALLBACK;
-		int max_polls = hdmi_sleeping ? 30 : 18;
+		/*
+		 * Many HDMI monitors pulse HPD low for 0.5-2.0 s when scanning
+		 * inputs or entering DPMS standby, and some monitors hold HPD
+		 * low continuously throughout DPMS standby while keeping DDC
+		 * (+5V EDID EEPROM at 0x50) powered. Debounce transient HPD
+		 * pulses, and when already in DPMS sleep on HDMI, verify via
+		 * DDC whether the sink is genuinely unplugged before tearing
+		 * down the connector (which would prevent wake).
+		 */
+		if (!connected && lt9611->hdmi_status == connector_status_connected) {
+			bool hdmi_sleeping = lt9611->sleep &&
+					     lt9611->exposed_sink != LT9611_SINK_DSI_FALLBACK;
+			int max_polls = hdmi_sleeping ? 30 : 18;
 
-		for (i = 0; i < max_polls; i++) {
-			msleep(50);
-			if (!lt9611_reg_read_retry(lt9611, 0x825e, &hpd_val) &&
-			    (hpd_val & (BIT(2) | BIT(0)))) {
+			for (i = 0; i < max_polls; i++) {
+				msleep(50);
+				if (!lt9611_reg_read_retry(lt9611, 0x825e, &hpd_val) &&
+				    (hpd_val & (BIT(2) | BIT(0)))) {
+					connected = true;
+					lt9611_reg_write_retry(lt9611, 0x8207, 0xff);
+					lt9611_reg_write_retry(lt9611, 0x8207, 0x3f);
+					dev_dbg(lt9611->dev,
+						"ignored transient HPD low pulse (%d ms)\n",
+						(i + 1) * 50);
+					break;
+				}
+			}
+
+			if (!connected && hdmi_sleeping && !lt9611_read_edid(lt9611)) {
 				connected = true;
-				lt9611_reg_write_retry(lt9611, 0x8207, 0xff);
-				lt9611_reg_write_retry(lt9611, 0x8207, 0x3f);
-				dev_dbg(lt9611->dev,
-					"ignored transient HPD low pulse (%d ms)\n",
-					(i + 1) * 50);
-				break;
+				dev_info(lt9611->dev,
+					 "HPD low during DPMS sleep but DDC EDID responsive; keeping connected for wakeup\n");
 			}
 		}
 
-		if (!connected && hdmi_sleeping && !lt9611_read_edid(lt9611)) {
-			connected = true;
-			dev_info(lt9611->dev,
-				 "HPD low during DPMS sleep but DDC EDID responsive; keeping connected for wakeup\n");
-		}
-	}
+		new_status = connected ? connector_status_connected :
+					 connector_status_disconnected;
+		if (new_status != lt9611->hdmi_status) {
+			lt9611->hdmi_status = new_status;
+			if (connected) {
+				dev_info(lt9611->dev, "hdmi cable connected\n");
+			} else {
+				lt9611->edid_valid = false;
+				dev_info(lt9611->dev, "hdmi cable disconnected\n");
+			}
 
-	new_status = connected ? connector_status_connected :
-				 connector_status_disconnected;
-	if (new_status != lt9611->hdmi_status) {
-		lt9611->hdmi_status = new_status;
-		if (connected) {
-			dev_info(lt9611->dev, "hdmi cable connected\n");
-		} else {
-			lt9611->edid_valid = false;
-			dev_info(lt9611->dev, "hdmi cable disconnected\n");
+			if (!lt9611_has_fallback(lt9611) &&
+			    lt9611->output_policy == LT9611_OUTPUT_AUTO) {
+				lt9611->status = new_status;
+				lt9611->exposed_sink = connected ? LT9611_SINK_HDMI :
+								   LT9611_SINK_NONE;
+				drm_bridge_hpd_notify(&lt9611->bridge, new_status);
+			} else {
+				lt9611_evaluate_sink_change(lt9611, false);
+			}
 		}
 
-		if (!lt9611_has_fallback(lt9611) &&
-		    lt9611->output_policy == LT9611_OUTPUT_AUTO) {
-			lt9611->status = new_status;
-			lt9611->exposed_sink = connected ? LT9611_SINK_HDMI :
-							   LT9611_SINK_NONE;
-			drm_bridge_hpd_notify(&lt9611->bridge, new_status);
-		} else {
-			lt9611_evaluate_sink_change(lt9611, false);
+		/*
+		 * Re-check live HPD level before unmasking IRQF_ONESHOT in case
+		 * a rising/falling HPD transition arrived during debounce sleep
+		 * or synchronous drm_bridge_hpd_notify() handling.
+		 */
+		if (!lt9611_reg_read_retry(lt9611, 0x825e, &hpd_val)) {
+			enum drm_connector_status live_status =
+				(hpd_val & (BIT(2) | BIT(0))) ?
+				connector_status_connected :
+				connector_status_disconnected;
+			if (live_status != lt9611->hdmi_status)
+				force_hpd_check = true;
 		}
 	}
 
@@ -1210,8 +1239,12 @@ lt9611_bridge_detect(struct drm_bridge *bridge, struct drm_connector *connector)
 
 static int lt9611_read_edid(struct lt9611 *lt9611)
 {
+	static const u8 edid_header[8] = {
+		0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00
+	};
 	u8 edid_tmp[EDID_SEG_SIZE] = { 0 };
 	unsigned int temp = 0;
+	u8 csum = 0;
 	int ret = 0;
 	int i, j, poll;
 
@@ -1265,7 +1298,7 @@ static int lt9611_read_edid(struct lt9611 *lt9611)
 		}
 
 		if (temp & DDC_NO_ACK) { /* DDC No Ack or Arbitration lost */
-			dev_err(lt9611->dev, "read edid failed: no ack\n");
+			dev_dbg(lt9611->dev, "read edid failed: no ack\n");
 			ret = -EIO;
 			goto end;
 
@@ -1278,7 +1311,32 @@ static int lt9611_read_edid(struct lt9611 *lt9611)
 			}
 
 		} else {
-			dev_err(lt9611->dev, "read edid failed: access not done\n");
+			dev_dbg(lt9611->dev, "read edid failed: access not done\n");
+			ret = -EIO;
+			goto end;
+		}
+	}
+
+	if (memcmp(edid_tmp, edid_header, sizeof(edid_header)) != 0) {
+		dev_dbg(lt9611->dev, "read edid failed: invalid block 0 header\n");
+		ret = -EIO;
+		goto end;
+	}
+
+	for (j = 0, csum = 0; j < 128; j++)
+		csum += edid_tmp[j];
+	if (csum != 0) {
+		dev_dbg(lt9611->dev, "read edid failed: block 0 checksum (%u)\n", csum);
+		ret = -EIO;
+		goto end;
+	}
+
+	if (edid_tmp[126] > 0) {
+		for (j = 128, csum = 0; j < EDID_SEG_SIZE; j++)
+			csum += edid_tmp[j];
+		if (csum != 0) {
+			dev_dbg(lt9611->dev,
+				"read edid failed: block 1 checksum (%u)\n", csum);
 			ret = -EIO;
 			goto end;
 		}
@@ -1307,11 +1365,30 @@ lt9611_get_edid_block(void *data, u8 *buf, unsigned int block, size_t len)
 		return -EINVAL;
 
 	if (block == 0) {
-		for (i = 0; i < 3; i++) {
+		/*
+		 * During physical HDMI plug-in, +5V/HPD pins often make contact
+		 * 50-250 ms before DDC SCL/SDA pins seat, and sleeping monitors
+		 * or capture bridges need several hundred ms to bring their DDC
+		 * slave online after +5V assertion. Back off 60 ms across up to
+		 * 8 attempts on initial uncached EDID reads while HPD stays high.
+		 */
+		int max_attempts = lt9611->edid_valid ? 3 : 8;
+
+		for (i = 0; i < max_attempts; i++) {
+			unsigned int hpd_val = 0;
+
 			ret = lt9611_read_edid(lt9611);
 			if (!ret)
 				break;
-			usleep_range(5000, 10000);
+			if (i + 1 >= max_attempts)
+				break;
+			if (!lt9611_reg_read_retry(lt9611, 0x825e, &hpd_val) &&
+			    !(hpd_val & (BIT(2) | BIT(0))) && !lt9611->sleep)
+				break;
+			if (lt9611->edid_valid)
+				usleep_range(5000, 10000);
+			else
+				msleep(60);
 		}
 		if (ret) {
 			if (lt9611->edid_valid &&
