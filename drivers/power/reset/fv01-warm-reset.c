@@ -24,6 +24,7 @@
 #include <linux/kernel.h>
 #include <linux/notifier.h>
 #include <linux/of.h>
+#include <linux/of_address.h>
 #include <linux/phy/phy.h>
 #include <linux/reboot.h>
 #include <linux/spmi.h>
@@ -125,13 +126,22 @@ static struct phy *fv04_edl_usb2_phy;
 
 static void fv04_pin_usb2_phy_for_edl(void)
 {
-	struct device_node *usb_np;
+	struct device_node *usb_np = NULL, *np;
 	int rc_init, rc_pwr;
 
 	if (!IS_ENABLED(CONFIG_GENERIC_PHY) || fv04_edl_usb2_phy)
 		return;
 
-	usb_np = of_find_node_by_path("/soc@0/usb@a600000");
+	for_each_compatible_node(np, NULL, "snps,dwc3") {
+		if (!of_device_is_available(np))
+			continue;
+		if (of_property_match_string(np, "phy-names", "usb2-phy") >= 0) {
+			usb_np = np;
+			break;
+		}
+	}
+	if (!usb_np)
+		usb_np = of_find_node_by_path("/soc@0/usb@a600000");
 	if (!usb_np)
 		return;
 
@@ -256,15 +266,59 @@ static int fv04_spmi_write8(struct spmi_device *sdev, u16 addr, u8 val)
 	return spmi_ext_register_writel(sdev, addr, &val, 1);
 }
 
+static struct spmi_device *fv04_find_pmic_spmi(const char *child_compat,
+					       u32 fallback_usid,
+					       const char *fallback_path)
+{
+	struct device_node *np, *child;
+	struct spmi_device *sdev;
+
+	if (child_compat) {
+		for_each_compatible_node(child, NULL, child_compat) {
+			if (!of_device_is_available(child))
+				continue;
+			np = of_get_parent(child);
+			if (np) {
+				sdev = spmi_find_device_by_of_node(np);
+				of_node_put(np);
+				if (sdev) {
+					of_node_put(child);
+					return sdev;
+				}
+			}
+		}
+	}
+
+	for_each_compatible_node(np, NULL, "qcom,spmi-pmic") {
+		u32 usid = U32_MAX;
+
+		if (!of_device_is_available(np))
+			continue;
+		if (!of_property_read_u32_index(np, "reg", 0, &usid) &&
+		    usid == fallback_usid) {
+			sdev = spmi_find_device_by_of_node(np);
+			if (sdev) {
+				of_node_put(np);
+				return sdev;
+			}
+		}
+	}
+
+	return fallback_path ? fv04_get_spmi_dev(fallback_path) : NULL;
+}
+
 static void fv04_init_pon_spmi(void)
 {
 	u8 v8c15 = 0xff, v1c10 = 0xff, v2852 = 0xff, v2954 = 0xff;
 	u8 v2b15 = 0xff, v2b44 = 0xff, v2b5e = 0xff, v7f5f = 0xff;
 	int w8c = -ENODEV;
 
-	fv04_spmi_s0 = fv04_get_spmi_dev("/soc@0/spmi@c400000/pmic@0");
-	fv04_spmi_s1 = fv04_get_spmi_dev("/soc@0/spmi@c400000/pmic@1");
-	fv04_spmi_s7 = fv04_get_spmi_dev("/soc@0/spmi@c400000/pmic@7");
+	fv04_spmi_s0 = fv04_find_pmic_spmi("qcom,pmk8350-pon", 0,
+					   "/soc@0/spmi@c400000/pmic@0");
+	fv04_spmi_s1 = fv04_find_pmic_spmi("qcom,pm8550-gpio", 1,
+					   "/soc@0/spmi@c400000/pmic@1");
+	fv04_spmi_s7 = fv04_find_pmic_spmi("qcom,pm8550b-gpio", 7,
+					   "/soc@0/spmi@c400000/pmic@7");
 
 	/* Restore normal runtime SDAM, Type-C DRP, and charger input state on every boot */
 	if (fv04_spmi_s0) {
@@ -539,22 +593,85 @@ static struct notifier_block fv01_warm_restart_nb = {
 	.priority = 200,
 };
 
+static u64 __init fv01_resolve_dt_dload_addr(u64 fallback_addr)
+{
+	struct of_phandle_args args;
+	struct device_node *scm_np;
+	struct resource res;
+	u64 resolved = fallback_addr;
+
+	scm_np = of_find_compatible_node(NULL, NULL, "qcom,scm");
+	if (!scm_np)
+		return fallback_addr;
+
+	if (!of_parse_phandle_with_fixed_args(scm_np, "qcom,dload-mode",
+					      1, 0, &args)) {
+		if (!of_address_to_resource(args.np, 0, &res))
+			resolved = (u64)res.start + args.args[0];
+		of_node_put(args.np);
+	}
+	of_node_put(scm_np);
+	return resolved;
+}
+
+static phys_addr_t __init fv01_resolve_dt_imem_base(const char *imem_compat,
+						    phys_addr_t fallback_base)
+{
+	struct device_node *imem_np;
+	struct resource res;
+	phys_addr_t base = fallback_base;
+
+	imem_np = of_find_compatible_node(NULL, NULL, imem_compat);
+	if (!imem_np)
+		imem_np = of_find_compatible_node(NULL, NULL, "qcom,msm-imem");
+	if (!imem_np)
+		return fallback_base;
+
+	if (!of_address_to_resource(imem_np, 0, &res)) {
+		resource_size_t sz = resource_size(&res);
+
+		if (fallback_base >= res.start &&
+		    fallback_base + FV01_IMEM_SIZE - 1 <= res.end)
+			base = fallback_base;
+		else if (sz >= FV01_IMEM_SIZE)
+			base = res.end + 1 - FV01_IMEM_SIZE;
+	}
+	of_node_put(imem_np);
+	return base;
+}
+
 static int __init fv01_warm_reset_init(void)
 {
+	const char *imem_compat = "qcom,sc7280-imem";
+	phys_addr_t imem_phys;
+	u64 fallback_dload;
 	int ret;
 
-	if (of_machine_is_compatible("faiot,fv04") ||
+	if (of_machine_is_compatible("qcom,sm8550") ||
+	    of_machine_is_compatible("qcom,qcs8550") ||
+	    of_machine_is_compatible("qcom,qcm8550") ||
+	    of_machine_is_compatible("faiot,fv04") ||
 	    of_machine_is_compatible("qcom,kalamap-hdk")) {
-		fv01_tcsr_boot_misc = FV04_TCSR_BOOT_MISC_DETECT;
+		fallback_dload = FV04_TCSR_BOOT_MISC_DETECT;
+		imem_compat = "qcom,sm8550-imem";
 		fv04_psci_warm_mode = true;
-	} else if (!of_machine_is_compatible("faiot,fv01") &&
-		   !of_machine_is_compatible("qcom,yupikp-iot")) {
+	} else if (of_machine_is_compatible("qcom,sc7280") ||
+		   of_machine_is_compatible("qcom,qcm6490") ||
+		   of_machine_is_compatible("qcom,qcs6490") ||
+		   of_machine_is_compatible("faiot,fv01") ||
+		   of_machine_is_compatible("qcom,yupikp-iot")) {
+		fallback_dload = FV01_TCSR_BOOT_MISC_DETECT;
+	} else {
 		return 0;
 	}
 
-	fv01_imem_base = ioremap(FV01_IMEM_BASE, FV01_IMEM_SIZE);
+	fv01_tcsr_boot_misc = fv01_resolve_dt_dload_addr(fallback_dload);
+	imem_phys = fv01_resolve_dt_imem_base(imem_compat, FV01_IMEM_BASE);
+
+	fv01_imem_base = ioremap(imem_phys, FV01_IMEM_SIZE);
 	if (!fv01_imem_base)
-		pr_warn("fv01-warm-reset: failed to ioremap IMEM, IMEM cookies skipped\n");
+		pr_warn("fv01-warm-reset: failed to ioremap IMEM (%pa), IMEM cookies skipped\n",
+			&imem_phys);
 
 	ret = register_reboot_notifier(&fv01_warm_reboot_nb);
 	if (ret)
