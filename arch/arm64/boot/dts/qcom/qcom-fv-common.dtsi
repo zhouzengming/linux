@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 /*
- * Shared carrier-board definitions for FV-series edge AI boards:
+ * Shared carrier-board definitions for FV-series / RhinoPi edge AI boards:
  *   - FV01 (A6490PF1 / A6490BF1, Qualcomm QCS6490)
- *   - FV04 (A8550PF1 / A8550BF1, Qualcomm QCS8550)
+ *   - FV04 & RhinoPi-X1 (A8550PF1 / A8550BF1 / RhinoPi-X1, Qualcomm QCS8550)
  */
 
 / {

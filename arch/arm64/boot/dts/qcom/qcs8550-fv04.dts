@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 /*
- * Device Tree for FAIOT / AidLux FV04 (A8550PF1 bare board / A8550BF1 box)
+ * Device Tree for FAIOT / AidLux FV04 & RhinoPi-X1 (A8550PF1 / A8550BF1 / RhinoPi-X1)
  * based on Qualcomm QCS8550 (KalamaP, SoC ID 603 / 0x25b).
  */
 /dts-v1/;
