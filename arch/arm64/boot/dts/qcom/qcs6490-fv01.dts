@@ -1042,7 +1042,7 @@
 									led@0 {
 										reg = <0>;
 										color = <LED_COLOR_ID_AMBER>;
-										function = LED_FUNCTION_WAN;
+										function = "swp1";
 										default-state = "keep";
 										linux,default-trigger = "netdev";
 									};
@@ -1050,7 +1050,7 @@
 									led@1 {
 										reg = <1>;
 										color = <LED_COLOR_ID_GREEN>;
-										function = LED_FUNCTION_WAN;
+										function = "swp1";
 										default-state = "keep";
 										linux,default-trigger = "netdev";
 									};
@@ -1070,7 +1070,7 @@
 									led@0 {
 										reg = <0>;
 										color = <LED_COLOR_ID_AMBER>;
-										function = LED_FUNCTION_LAN;
+										function = "swp2";
 										default-state = "keep";
 										linux,default-trigger = "netdev";
 									};
@@ -1078,7 +1078,7 @@
 									led@1 {
 										reg = <1>;
 										color = <LED_COLOR_ID_GREEN>;
-										function = LED_FUNCTION_LAN;
+										function = "swp2";
 										default-state = "keep";
 										linux,default-trigger = "netdev";
 									};
@@ -1106,7 +1106,7 @@
 									led@0 {
 										reg = <0>;
 										color = <LED_COLOR_ID_AMBER>;
-										function = LED_FUNCTION_LAN;
+										function = "swp3";
 										default-state = "keep";
 										linux,default-trigger = "netdev";
 									};
@@ -1114,7 +1114,7 @@
 									led@1 {
 										reg = <1>;
 										color = <LED_COLOR_ID_GREEN>;
-										function = LED_FUNCTION_LAN;
+										function = "swp3";
 										default-state = "keep";
 										linux,default-trigger = "netdev";
 									};
@@ -1134,7 +1134,7 @@
 									led@0 {
 										reg = <0>;
 										color = <LED_COLOR_ID_AMBER>;
-										function = LED_FUNCTION_LAN;
+										function = "swp4";
 										default-state = "keep";
 										linux,default-trigger = "netdev";
 									};
@@ -1142,7 +1142,7 @@
 									led@1 {
 										reg = <1>;
 										color = <LED_COLOR_ID_GREEN>;
-										function = LED_FUNCTION_LAN;
+										function = "swp4";
 										default-state = "keep";
 										linux,default-trigger = "netdev";
 									};
