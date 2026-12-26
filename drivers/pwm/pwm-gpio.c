@@ -16,8 +16,11 @@
 #include <linux/gpio/consumer.h>
 #include <linux/hrtimer.h>
 #include <linux/irq_work.h>
+#include <linux/ktime.h>
 #include <linux/limits.h>
 #include <linux/math.h>
+#include <linux/math64.h>
+#include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
@@ -38,6 +41,10 @@ struct pwm_gpio {
 	/* Protect internal state between pwm_ops, irq_work, and hrtimer */
 	spinlock_t lock;
 
+	ktime_t last_edge;
+	s64 duty_err_scaled;
+	u64 lat_ewma_ns;
+
 	int target_cpu;
 	bool starting;
 	bool changing;
@@ -45,16 +52,31 @@ struct pwm_gpio {
 	bool level;
 };
 
+/*
+ * Minimum pulse width when clamping closed-loop compensation, and maximum
+ * PWM period (100 ms / >= 10 Hz) where microsecond idle-exit compensation
+ * applies. Keeping period <= 10^8 ns also guarantees s64 products stay >100x
+ * below S64_MAX without 128-bit arithmetic.
+ */
+#define PWM_GPIO_MIN_PULSE_NS		1500ULL
+#define PWM_GPIO_REARM_HEADROOM_NS	1000ULL
+#define PWM_GPIO_COMP_MAX_PERIOD_NS	100000000ULL
+
 static int pwm_gpio_select_little_cpu(void)
 {
 	unsigned long best_cap = ULONG_MAX;
 	int best_cpu = -1;
 	int cpu;
 
+	/*
+	 * Pick the highest-numbered lowest-capacity CPU (e.g. CPU2 on 3-little
+	 * big.LITTLE SoCs) rather than CPU0, avoiding boot-CPU housekeeping and
+	 * default GIC SPI interrupt traffic.
+	 */
 	for_each_online_cpu(cpu) {
 		unsigned long cap = arch_scale_cpu_capacity(cpu);
 
-		if (cap < best_cap) {
+		if (cap <= best_cap) {
 			best_cap = cap;
 			best_cpu = cpu;
 		}
@@ -80,21 +102,80 @@ static void pwm_gpio_round(struct pwm_state *dest, const struct pwm_state *src)
 	dest->duty_cycle -= remainder;
 }
 
-static u64 pwm_gpio_toggle(struct pwm_gpio *gpwm, bool level)
+static u64 pwm_gpio_toggle(struct pwm_gpio *gpwm, bool level, ktime_t *edge_now,
+			   bool reset_err)
 {
 	const struct pwm_state *state = &gpwm->state;
 	bool invert = state->polarity == PWM_POLARITY_INVERSED;
+	u64 period = state->period;
+	u64 duty = state->duty_cycle;
+	ktime_t now;
 
 	gpwm->level = level;
 	gpiod_set_value(gpwm->gpio, gpwm->level ^ invert);
+	now = ktime_get();
+	if (edge_now)
+		*edge_now = now;
 
-	if (!state->duty_cycle || state->duty_cycle == state->period) {
+	if (!duty || duty == period) {
 		gpwm->running = false;
+		gpwm->duty_err_scaled = 0;
+		gpwm->lat_ewma_ns = 0;
+		gpwm->last_edge = now;
 		return 0;
 	}
 
 	gpwm->running = true;
-	return level ? state->duty_cycle : state->period - state->duty_cycle;
+
+	if (reset_err || period > PWM_GPIO_COMP_MAX_PERIOD_NS ||
+	    ktime_to_ns(gpwm->last_edge) <= 0) {
+		gpwm->duty_err_scaled = 0;
+		gpwm->lat_ewma_ns = 0;
+		gpwm->last_edge = now;
+		return level ? duty : period - duty;
+	}
+
+	/*
+	 * Closed-loop 1st-order delta-sigma duty-cycle servo:
+	 * Measure the actual physical duration of the phase that just ended
+	 * (!level) and integrate scaled charge error:
+	 *   E += T_high * (P - D)   after a HIGH phase
+	 *   E -= T_low  * D         after a LOW phase
+	 * Adjusting the next toggle by E / P cancels asymmetric cpuidle WFI
+	 * wakeup latencies and transient IRQ stalls with zero steady-state
+	 * duty error while keeping T_high_cmd + T_low_cmd locked to period P.
+	 */
+	{
+		s64 raw_ns = ktime_to_ns(ktime_sub(now, gpwm->last_edge));
+		u64 actual_ns = raw_ns > 0 ? min_t(u64, (u64)raw_ns, period * 4) : 0;
+		s64 limit = (s64)(period * 4) * (s64)period;
+		s64 max_adj = (s64)(min(duty, period - duty) >> 2);
+		s64 adj, cmd;
+
+		gpwm->last_edge = now;
+
+		if (!level)
+			gpwm->duty_err_scaled += (s64)actual_ns * (s64)(period - duty);
+		else
+			gpwm->duty_err_scaled -= (s64)actual_ns * (s64)duty;
+
+		gpwm->duty_err_scaled = clamp(gpwm->duty_err_scaled, -limit, limit);
+
+		if (level) {
+			adj = clamp(div64_s64(gpwm->duty_err_scaled, (s64)period),
+				    -max_adj, max_adj);
+			cmd = (s64)duty - adj;
+		} else {
+			s64 mid = (s64)duty * (s64)(period - duty);
+
+			adj = clamp(div64_s64(gpwm->duty_err_scaled - mid, (s64)period),
+				    -max_adj, max_adj);
+			cmd = (s64)(period - duty) + adj;
+		}
+
+		return (u64)max_t(s64, cmd, (s64)min_t(u64, min(duty, period - duty),
+						       PWM_GPIO_MIN_PULSE_NS));
+	}
 }
 
 static void pwm_gpio_start_work(struct irq_work *work)
@@ -113,7 +194,8 @@ static void pwm_gpio_start_work(struct irq_work *work)
 		gpwm->state = gpwm->next_state;
 	}
 
-	next_toggle = pwm_gpio_toggle(gpwm, !!gpwm->state.duty_cycle);
+	next_toggle = pwm_gpio_toggle(gpwm, !!gpwm->state.duty_cycle, NULL,
+				      true);
 	if (next_toggle)
 		hrtimer_start(&gpwm->gpio_timer, ns_to_ktime(next_toggle),
 			      HRTIMER_MODE_REL_PINNED);
@@ -123,6 +205,8 @@ static enum hrtimer_restart pwm_gpio_timer(struct hrtimer *gpio_timer)
 {
 	struct pwm_gpio *gpwm = container_of(gpio_timer, struct pwm_gpio,
 					     gpio_timer);
+	bool reset_err = false;
+	ktime_t edge_now;
 	u64 next_toggle;
 	bool new_level;
 
@@ -135,6 +219,7 @@ static enum hrtimer_restart pwm_gpio_timer(struct hrtimer *gpio_timer)
 	if (!gpwm->level && gpwm->changing) {
 		gpwm->changing = false;
 		gpwm->state = gpwm->next_state;
+		reset_err = true;
 		new_level = !!gpwm->state.duty_cycle;
 	} else {
 		new_level = !gpwm->level;
@@ -148,10 +233,47 @@ static enum hrtimer_restart pwm_gpio_timer(struct hrtimer *gpio_timer)
 		return HRTIMER_NORESTART;
 	}
 
-	next_toggle = pwm_gpio_toggle(gpwm, new_level);
-	if (next_toggle)
-		hrtimer_forward(gpio_timer, hrtimer_get_expires(gpio_timer),
-				ns_to_ktime(next_toggle));
+	next_toggle = pwm_gpio_toggle(gpwm, new_level, &edge_now, reset_err);
+	if (next_toggle) {
+		const struct pwm_state *st = &gpwm->state;
+		u64 nominal = new_level ? st->duty_cycle :
+					  st->period - st->duty_cycle;
+		ktime_t prev_expires = hrtimer_get_expires(gpio_timer);
+		ktime_t min_expires = ktime_add_ns(edge_now,
+						   PWM_GPIO_REARM_HEADROOM_NS);
+		s64 cur_lat = ktime_to_ns(ktime_sub(edge_now, prev_expires));
+		ktime_t next_expires;
+
+		if (!reset_err && cur_lat > 0 && (u64)cur_lat < st->period)
+			gpwm->lat_ewma_ns = gpwm->lat_ewma_ns ?
+				((gpwm->lat_ewma_ns * 7 + (u64)cur_lat) >> 3) :
+				(u64)cur_lat;
+
+		/*
+		 * Keep phase lock on prev_expires whenever nominal expiry is
+		 * still ahead of min_expires (preventing delta-sigma trimming
+		 * from slipping off the carrier grid due to WFI wakeup delay).
+		 * When an external stall genuinely overruns nominal expiry,
+		 * re-anchor from edge_now minus EWMA wakeup latency so the
+		 * upcoming pulse is not stretched by +lat_ewma_ns.
+		 */
+		next_expires = ktime_add_ns(prev_expires, next_toggle);
+		if (unlikely(ktime_before(next_expires, min_expires))) {
+			if (!ktime_before(ktime_add_ns(prev_expires, nominal),
+					  min_expires)) {
+				next_expires = min_expires;
+			} else {
+				u64 wait_ns = next_toggle > gpwm->lat_ewma_ns ?
+					      next_toggle - gpwm->lat_ewma_ns : 0;
+
+				wait_ns = max_t(u64, wait_ns,
+						PWM_GPIO_REARM_HEADROOM_NS);
+				next_expires = ktime_add_ns(edge_now, wait_ns);
+			}
+		}
+
+		hrtimer_set_expires(gpio_timer, next_expires);
+	}
 
 	return next_toggle ? HRTIMER_RESTART : HRTIMER_NORESTART;
 }
@@ -217,7 +339,8 @@ static int pwm_gpio_apply(struct pwm_chip *chip, struct pwm_device *pwm,
 
 			gpwm->starting = false;
 			next_toggle = pwm_gpio_toggle(gpwm,
-						      !!gpwm->state.duty_cycle);
+						      !!gpwm->state.duty_cycle,
+						      NULL, true);
 			if (next_toggle)
 				hrtimer_start(&gpwm->gpio_timer,
 					      ns_to_ktime(next_toggle),
