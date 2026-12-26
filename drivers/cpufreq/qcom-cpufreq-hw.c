@@ -283,6 +283,8 @@ static int qcom_cpufreq_hw_read_lut(struct device *cpu_dev,
 				if (!qcom_cpufreq_update_opp(cpu_dev, prev_freq, volt)) {
 					prev->frequency = prev_freq;
 					prev->flags = CPUFREQ_BOOST_FREQ;
+					policy->boost_supported = true;
+					policy->boost_enabled = cpufreq_boost_enabled();
 				} else {
 					dev_warn(cpu_dev, "failed to update OPP for freq=%d\n",
 						 freq);
@@ -605,6 +607,15 @@ static void qcom_cpufreq_ready(struct cpufreq_policy *policy)
 		enable_irq(data->throttle_irq);
 }
 
+static int qcom_cpufreq_hw_set_boost(struct cpufreq_policy *policy, int state)
+{
+	if (!policy->freq_table)
+		return -ENXIO;
+
+	policy->cpuinfo.max_freq = 0;
+	return cpufreq_boost_set_sw(policy, state);
+}
+
 static struct cpufreq_driver cpufreq_qcom_hw_driver = {
 	.flags		= CPUFREQ_NEED_INITIAL_FREQ_CHECK |
 			  CPUFREQ_HAVE_GOVERNOR_PER_POLICY |
@@ -620,7 +631,8 @@ static struct cpufreq_driver cpufreq_qcom_hw_driver = {
 	.fast_switch    = qcom_cpufreq_hw_fast_switch,
 	.name		= "qcom-cpufreq-hw",
 	.ready		= qcom_cpufreq_ready,
-	.set_boost	= cpufreq_boost_set_sw,
+	.boost_enabled	= true,
+	.set_boost	= qcom_cpufreq_hw_set_boost,
 };
 
 static unsigned long qcom_cpufreq_hw_recalc_rate(struct clk_hw *hw, unsigned long parent_rate)
