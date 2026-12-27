@@ -17,6 +17,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/reset.h>
 #include <linux/slab.h>
+#include <linux/timekeeping.h>
 #include <linux/workqueue.h>
 
 #define USB2_PHY_USB_PHY_UTMI_CTRL0		(0x3c)
@@ -109,6 +110,8 @@ struct phy_override_seq {
 #define NUM_HSPHY_TUNING_PARAMS	(9)
 #define HSPHY_BC12_GUARD_POLL_MS	150
 #define HSPHY_BC12_GUARD_POLL_COUNT	25
+#define HSPHY_BC12_BOOT_POLL_MS		250
+#define HSPHY_BC12_BOOT_GUARD_SEC	60
 
 /**
  * struct qcom_snps_hsphy - snps hs phy attributes
@@ -247,19 +250,35 @@ static void qcom_snps_hsphy_override_work(struct work_struct *work)
 	struct qcom_snps_hsphy *hsphy = container_of(work,
 						     struct qcom_snps_hsphy,
 						     override_work.work);
+	bool boot_guard_active;
+	bool released;
 
 	mutex_lock(&hsphy->lock);
-	if (!hsphy->phy_initialized || !hsphy->override_polls_left) {
+	boot_guard_active = (hsphy->mode == PHY_MODE_USB_DEVICE ||
+			     hsphy->mode == PHY_MODE_USB_HOST) &&
+			    ktime_get_boottime_seconds() < HSPHY_BC12_BOOT_GUARD_SEC;
+	if (!hsphy->phy_initialized ||
+	    (!hsphy->override_polls_left && !boot_guard_active)) {
 		hsphy->override_polls_left = 0;
 		mutex_unlock(&hsphy->lock);
 		return;
 	}
 
-	qcom_snps_hsphy_release_utmi_override_locked(hsphy);
-	hsphy->override_polls_left--;
+	released = qcom_snps_hsphy_release_utmi_override_locked(hsphy);
+	if (released) {
+		hsphy->override_polls_left = max_t(unsigned int,
+						   hsphy->override_polls_left,
+						   HSPHY_BC12_GUARD_POLL_COUNT);
+	} else if (hsphy->override_polls_left) {
+		hsphy->override_polls_left--;
+	}
+
 	if (hsphy->override_polls_left)
 		mod_delayed_work(system_dfl_wq, &hsphy->override_work,
 				 msecs_to_jiffies(HSPHY_BC12_GUARD_POLL_MS));
+	else if (boot_guard_active)
+		mod_delayed_work(system_dfl_wq, &hsphy->override_work,
+				 msecs_to_jiffies(HSPHY_BC12_BOOT_POLL_MS));
 	mutex_unlock(&hsphy->lock);
 }
 

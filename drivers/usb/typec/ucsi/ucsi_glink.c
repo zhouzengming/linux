@@ -4,6 +4,7 @@
  * Copyright (c) 2023, Linaro Ltd
  */
 #include <linux/auxiliary_bus.h>
+#include <linux/interrupt.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of_device.h>
@@ -60,10 +61,16 @@ struct __packed ucsi_notify_ind_msg {
 	u32                     reserved;
 };
 
+struct pmic_glink_ucsi_port_irq {
+	struct pmic_glink_ucsi *ucsi;
+	u8 port_num;
+};
+
 struct pmic_glink_ucsi {
 	struct device *dev;
 
 	struct gpio_desc *port_orientation[PMIC_GLINK_MAX_PORTS];
+	struct pmic_glink_ucsi_port_irq port_irq[PMIC_GLINK_MAX_PORTS];
 
 	struct pmic_glink_client *client;
 
@@ -207,24 +214,59 @@ static void pmic_glink_ucsi_update_connector(struct ucsi_connector *con)
 static void pmic_glink_ucsi_connector_status(struct ucsi_connector *con)
 {
 	struct pmic_glink_ucsi *ucsi = ucsi_get_drvdata(con->ucsi);
+	struct gpio_desc *desc = NULL;
 	int orientation;
 
+	if (con->num > 0 && con->num <= PMIC_GLINK_MAX_PORTS)
+		desc = ucsi->port_orientation[con->num - 1];
+
 	if (!UCSI_CONSTAT(con, CONNECTED)) {
+		if (desc) {
+			orientation = gpiod_get_value_cansleep(desc);
+			if (orientation > 0) {
+				typec_set_orientation(con->port,
+						      TYPEC_ORIENTATION_REVERSE);
+				return;
+			}
+			if (orientation == 0)
+				typec_set_orientation(con->port,
+						      TYPEC_ORIENTATION_NORMAL);
+		}
 		typec_set_orientation(con->port, TYPEC_ORIENTATION_NONE);
 		return;
 	}
 
-	if (con->num > PMIC_GLINK_MAX_PORTS ||
-	    !ucsi->port_orientation[con->num - 1])
+	if (!desc)
 		return;
 
-	orientation = gpiod_get_value(ucsi->port_orientation[con->num - 1]);
+	orientation = gpiod_get_value_cansleep(desc);
 	if (orientation >= 0) {
 		typec_set_orientation(con->port,
 				      orientation ?
 				      TYPEC_ORIENTATION_REVERSE :
 				      TYPEC_ORIENTATION_NORMAL);
 	}
+}
+
+static irqreturn_t pmic_glink_ucsi_orientation_irq(int irq, void *data)
+{
+	struct pmic_glink_ucsi_port_irq *pirq = data;
+	struct pmic_glink_ucsi *ucsi = pirq->ucsi;
+	struct ucsi *__ucsi = ucsi->ucsi;
+	struct ucsi_connector *con;
+
+	if (!READ_ONCE(ucsi->ucsi_registered) || !__ucsi || !__ucsi->connector ||
+	    !pirq->port_num || pirq->port_num > __ucsi->cap.num_connectors)
+		return IRQ_HANDLED;
+
+	con = &__ucsi->connector[pirq->port_num - 1];
+	if (con->port && ucsi_con_mutex_lock(con)) {
+		pmic_glink_ucsi_connector_status(con);
+		ucsi_con_mutex_unlock(con);
+	}
+	ucsi_connector_change(__ucsi, pirq->port_num);
+
+	return IRQ_HANDLED;
 }
 
 static const struct ucsi_operations pmic_glink_ucsi_ops = {
@@ -322,10 +364,10 @@ static void pmic_glink_ucsi_register(struct work_struct *work)
 
 	if (!ucsi->ucsi_registered && pd_running) {
 		ucsi_register(ucsi->ucsi);
-		ucsi->ucsi_registered = true;
+		WRITE_ONCE(ucsi->ucsi_registered, true);
 	} else if (ucsi->ucsi_registered && !pd_running) {
+		WRITE_ONCE(ucsi->ucsi_registered, false);
 		ucsi_unregister(ucsi->ucsi);
-		ucsi->ucsi_registered = false;
 	}
 }
 
@@ -453,6 +495,21 @@ static int pmic_glink_ucsi_probe(struct auxiliary_device *adev,
 					     "unable to acquire orientation gpio\n");
 
 		ucsi->port_orientation[port] = desc;
+		ucsi->port_irq[port].ucsi = ucsi;
+		ucsi->port_irq[port].port_num = port + 1;
+		ret = gpiod_to_irq(desc);
+		if (ret > 0) {
+			ret = devm_request_threaded_irq(dev, ret, NULL,
+							pmic_glink_ucsi_orientation_irq,
+							IRQF_TRIGGER_RISING |
+							IRQF_TRIGGER_FALLING |
+							IRQF_ONESHOT,
+							dev_name(dev),
+							&ucsi->port_irq[port]);
+			if (ret)
+				dev_warn(dev, "failed to request orientation irq for port %u: %d\n",
+					 port, ret);
+		}
 	}
 
 	ucsi->client = devm_pmic_glink_client_alloc(dev, PMIC_GLINK_OWNER_USBC,
@@ -477,7 +534,7 @@ static void pmic_glink_ucsi_remove(struct auxiliary_device *adev)
 
 	/* register_work may have unregistered the instance already */
 	if (ucsi->ucsi_registered) {
-		ucsi->ucsi_registered = false;
+		WRITE_ONCE(ucsi->ucsi_registered, false);
 		ucsi_unregister(ucsi->ucsi);
 	}
 }
