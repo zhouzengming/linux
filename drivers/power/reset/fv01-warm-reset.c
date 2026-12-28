@@ -21,7 +21,9 @@
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/init.h>
 #include <linux/io.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
+#include <linux/mutex.h>
 #include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -30,6 +32,7 @@
 #include <linux/spmi.h>
 #include <linux/string.h>
 #include <linux/syscore_ops.h>
+#include <linux/workqueue.h>
 
 #define FV01_TCSR_BOOT_MISC_DETECT	0x01fd3000ULL
 #define FV04_TCSR_BOOT_MISC_DETECT	0x01fd9000ULL
@@ -78,20 +81,39 @@
  *      when SYSOK is already high.
  *   3. Mask PM8550 CBLPWR (0-01 0x8c16 / 0x8c14) while leaving KPDPWR_N
  *      (0-00 0x0815 bit 7) enabled, and restore runtime defaults on next boot.
+ *
+ * Runtime 12V DC vs Type-C USBIN power-path arbitration on FV04 / RhinoPi-X1:
+ *   The carrier board steps 12V DC down to ~4.07 V onto PM8550B VBAT (leaving
+ *   0-07 0x2a06 DCIN unused) and wires 12V presence to PM8550 GPIO5 (0-01
+ *   0x8c10 bit 0), whereas OEM signed adsp_dtb.mbn / xbl_config.elf keep
+ *   Qualcomm's 4.35 V mobile battery-charging and USB-PD Sink policy enabled.
+ *   Without HLOS arbitration, attaching a USB-C PD host switches PM8550B
+ *   VPH_PWR onto USBIN (0-07 0x270b USE_USBIN=1), back-feeds the 4.07 V buck
+ *   rail, clamps USBIN via AICL (~1.3 A), and trips PM8550B UVLO under load.
+ *   Whenever PM8550 GPIO5 reports 12V DC present (0-01 0x8c10 bit 0 == 1),
+ *   assert PM8550B_USB_CMD_IL USBIN_SUSPEND (0-07 0x2954 bit 0 = 1) so VPH_PWR
+ *   is supplied exclusively by 12V DC while keeping Type-C peripheral data
+ *   active; clear USBIN_SUSPEND when 12V DC is absent or before S5 poweroff.
  */
 #define PMK8550_SDAM02_SYSOK_SKIP	0x719fU
 #define PMK8550_SDAM16_SHDN_TYPEC_CFG	0x7f5fU
 #define PMK8550_SDAM16_SHDN_DEFAULT	0x03U
 
+#define PM8550_GPIO5_CBLPWR_INT_RT_STS	0x8c10U
+#define PM8550_GPIO5_CBLPWR_PRESENT_BIT	0x01U
 #define PM8550_GPIO5_CBLPWR_LATCHED_CLR	0x8c14U
 #define PM8550_GPIO5_CBLPWR_EN_SET	0x8c15U
 #define PM8550_GPIO5_CBLPWR_EN_CLR	0x8c16U
 
 #define PM8550B_PBS_INT_RT_STS		0x1c10U
 #define PM8550B_PBS_SYSOK_BIT		0x04U
+#define PM8550B_POWER_PATH_STATUS	0x270bU
 #define PM8550B_BATIF_SHIP_MODE_CTRL	0x2852U
+#define PM8550B_USB_INT_RT_STS		0x2910U
+#define PM8550B_USB_PLUGIN_BIT		0x10U
 #define PM8550B_USB_INT_EN_CLR		0x2916U
 #define PM8550B_USB_CMD_IL		0x2954U
+#define PM8550B_USB_SUSPEND_BIT		0x01U
 #define PM8550B_WLS_CMD_IL		0x2a54U
 #define PM8550B_TYPEC_SM_STATUS		0x2b0aU
 #define PM8550B_TYPEC_VBUS_VSAFE0V	0x40U
@@ -307,6 +329,80 @@ static struct spmi_device *fv04_find_pmic_spmi(const char *child_compat,
 	return fallback_path ? fv04_get_spmi_dev(fallback_path) : NULL;
 }
 
+#define FV04_PWRPATH_FAST_CHECKS	15U
+#define FV04_PWRPATH_FAST_DELAY		(2 * HZ)
+#define FV04_PWRPATH_STEADY_DELAY	(5 * HZ)
+
+static DEFINE_MUTEX(fv04_pwrpath_lock);
+static void fv04_pwrpath_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(fv04_pwrpath_work, fv04_pwrpath_work_fn);
+static unsigned int fv04_pwrpath_ticks;
+static bool fv04_pwrpath_stopping;
+
+static void fv04_sync_dc_power_path(const char *reason, bool force_log)
+{
+	u8 v8c10 = 0, cur_2954 = 0, next_2954, v2954 = 0xff, v270b = 0xff;
+	bool dc_12v_present;
+
+	if (READ_ONCE(fv04_pwrpath_stopping) || !fv04_spmi_s1 || !fv04_spmi_s7)
+		return;
+
+	mutex_lock(&fv04_pwrpath_lock);
+	if (READ_ONCE(fv04_pwrpath_stopping))
+		goto out_unlock;
+
+	if (fv04_spmi_read8(fv04_spmi_s1, PM8550_GPIO5_CBLPWR_INT_RT_STS, &v8c10) ||
+	    fv04_spmi_read8(fv04_spmi_s7, PM8550B_USB_CMD_IL, &cur_2954))
+		goto out_unlock;
+
+	dc_12v_present = !!(v8c10 & PM8550_GPIO5_CBLPWR_PRESENT_BIT);
+	next_2954 = (cur_2954 & ~PM8550B_USB_SUSPEND_BIT) |
+		    (dc_12v_present ? PM8550B_USB_SUSPEND_BIT : 0x00U);
+
+	if (cur_2954 != next_2954) {
+		fv04_spmi_write8(fv04_spmi_s7, PM8550B_USB_CMD_IL, next_2954);
+		usleep_range(2000, 4000);
+	}
+
+	if (cur_2954 != next_2954 || force_log) {
+		fv04_spmi_read8(fv04_spmi_s7, PM8550B_USB_CMD_IL, &v2954);
+		fv04_spmi_read8(fv04_spmi_s7, PM8550B_POWER_PATH_STATUS, &v270b);
+		pr_info("fv01-warm-reset: FV04 power path -> %s (%s: 8c10=0x%02x 2954=0x%02x->0x%02x 270b=0x%02x)\n",
+			dc_12v_present ? "12V-DC (USBIN suspended)" : "Type-C USBIN",
+			reason, v8c10, cur_2954, v2954, v270b);
+	}
+
+out_unlock:
+	mutex_unlock(&fv04_pwrpath_lock);
+}
+
+static void fv04_pwrpath_work_fn(struct work_struct *work)
+{
+	unsigned long delay;
+
+	if (READ_ONCE(fv04_pwrpath_stopping))
+		return;
+
+	fv04_sync_dc_power_path("guard", false);
+
+	if (READ_ONCE(fv04_pwrpath_stopping))
+		return;
+
+	if (fv04_pwrpath_ticks < FV04_PWRPATH_FAST_CHECKS) {
+		fv04_pwrpath_ticks++;
+		delay = FV04_PWRPATH_FAST_DELAY;
+	} else {
+		delay = round_jiffies_relative(FV04_PWRPATH_STEADY_DELAY);
+	}
+	schedule_delayed_work(&fv04_pwrpath_work, delay);
+}
+
+static void fv04_stop_pwrpath_guard(void)
+{
+	WRITE_ONCE(fv04_pwrpath_stopping, true);
+	cancel_delayed_work_sync(&fv04_pwrpath_work);
+}
+
 static void fv04_init_pon_spmi(void)
 {
 	u8 v8c15 = 0xff, v1c10 = 0xff, v2852 = 0xff, v2954 = 0xff;
@@ -332,7 +428,6 @@ static void fv04_init_pon_spmi(void)
 		fv04_spmi_read8(fv04_spmi_s1, PM8550_GPIO5_CBLPWR_EN_SET, &v8c15);
 	}
 	if (fv04_spmi_s7) {
-		fv04_spmi_write8(fv04_spmi_s7, PM8550B_USB_CMD_IL, 0x00U);
 		fv04_spmi_write8(fv04_spmi_s7, PM8550B_WLS_CMD_IL, 0x00U);
 		if (!fv04_spmi_read8(fv04_spmi_s7, PM8550B_TYPEC_INT_EN_CFG1, &v2b5e) &&
 		    (v2b5e & PM8550B_TYPEC_INT_CFG1_DEFAULT) != PM8550B_TYPEC_INT_CFG1_DEFAULT)
@@ -348,6 +443,15 @@ static void fv04_init_pon_spmi(void)
 					 PM8550B_TYPEC_DEFAULT_DRP);
 			fv04_spmi_read8(fv04_spmi_s7, PM8550B_TYPEC_MODE_CFG, &v2b44);
 		}
+	}
+
+	WRITE_ONCE(fv04_pwrpath_stopping, false);
+	fv04_pwrpath_ticks = 0;
+	fv04_sync_dc_power_path("boot", true);
+	if (fv04_spmi_s1 && fv04_spmi_s7)
+		schedule_delayed_work(&fv04_pwrpath_work, FV04_PWRPATH_FAST_DELAY);
+
+	if (fv04_spmi_s7) {
 		fv04_spmi_read8(fv04_spmi_s7, PM8550B_PBS_INT_RT_STS, &v1c10);
 		fv04_spmi_read8(fv04_spmi_s7, PM8550B_BATIF_SHIP_MODE_CTRL, &v2852);
 		fv04_spmi_read8(fv04_spmi_s7, PM8550B_USB_CMD_IL, &v2954);
@@ -359,6 +463,7 @@ static void fv04_init_pon_spmi(void)
 
 static void fv04_release_pon_spmi(void)
 {
+	fv04_stop_pwrpath_guard();
 	spmi_device_put(fv04_spmi_s0);
 	spmi_device_put(fv04_spmi_s1);
 	spmi_device_put(fv04_spmi_s7);
@@ -385,17 +490,21 @@ static void fv04_apply_poweroff_sdam_and_cblpwr(void)
 
 static void fv04_prepare_poweroff_pon_state(const char *stage)
 {
-	u8 v1c10 = 0xff, v2852 = 0xff, v2954 = 0xff, v2b0a = 0xff, v2b0b = 0xff;
-	u8 v2b44 = 0xff, v7f5f = 0xff, v719f = 0xff;
+	u8 v1c10 = 0xff, v2852 = 0xff, v2910 = 0xff, v2954 = 0xff;
+	u8 v2b0a = 0xff, v2b0b = 0xff, v2b44 = 0xff, v7f5f = 0xff, v719f = 0xff;
 	int i;
 
+	fv04_stop_pwrpath_guard();
 	fv04_apply_poweroff_sdam_and_cblpwr();
+	usleep_range(5000, 8000);
 
 	if (fv04_spmi_s7) {
 		fv04_spmi_read8(fv04_spmi_s7, PM8550B_PBS_INT_RT_STS, &v1c10);
+		fv04_spmi_read8(fv04_spmi_s7, PM8550B_USB_INT_RT_STS, &v2910);
 		fv04_spmi_read8(fv04_spmi_s7, PM8550B_TYPEC_MISC_STATUS, &v2b0b);
 
 		if ((v1c10 & PM8550B_PBS_SYSOK_BIT) ||
+		    (v2910 & PM8550B_USB_PLUGIN_BIT) ||
 		    (v2b0b & PM8550B_TYPEC_CC_ATTACHED)) {
 			/*
 			 * Step 1: Unmasked 20 ms TYPEC_DISABLE_CMD pulse so ADSP
@@ -463,6 +572,7 @@ static void fv04_syscore_shutdown(void *data)
 	if (!fv04_psci_warm_mode || system_state != SYSTEM_POWER_OFF)
 		return;
 
+	WRITE_ONCE(fv04_pwrpath_stopping, true);
 	fv04_apply_poweroff_sdam_and_cblpwr();
 
 	if (fv04_spmi_s7) {
@@ -508,6 +618,7 @@ static bool fv04_syscore_registered;
 #else
 static inline void fv04_init_pon_spmi(void) {}
 static inline void fv04_release_pon_spmi(void) {}
+static inline void fv04_stop_pwrpath_guard(void) {}
 static inline void fv04_assert_eusb2_repeater_for_edl(void) {}
 static inline void fv04_prepare_poweroff_pon_state(const char *stage) {}
 #endif
@@ -525,6 +636,9 @@ static int fv01_warm_reboot_notify(struct notifier_block *nb,
 				   unsigned long action, void *data)
 {
 	const char *cmd = data;
+
+	if (fv04_psci_warm_mode)
+		fv04_stop_pwrpath_guard();
 
 	if (action == SYS_POWER_OFF && fv04_psci_warm_mode)
 		return NOTIFY_DONE;
